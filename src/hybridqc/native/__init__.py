@@ -1,11 +1,15 @@
-"""Native-engine scaffolding for HCU.
+"""Canonical Python boundary for the HybridQC native v2 engine.
 
 This package provides:
 
-- a frozen normalized interface between Python and the native engine
-- conversion helpers from existing HCU Python objects into that interface
-- a bridge that calls the compiled native module when available
-- a Python fallback simulator for early parity and schema validation
+- validated, normalized wire schemas shared with the Rust extension;
+- lowering from rich HybridQC Python objects into those schemas;
+- explicit loading and execution through the required compiled native scheduler;
+- stable typed-object and JSON entry points for orchestration.
+
+The Rust v2 transition-system scheduler is the production semantic authority.
+Python modules own transport, lowering, orchestration, and compatibility, not a
+second implementation of canonical scheduler behavior.
 """
 
 from .bindings import (
@@ -15,14 +19,16 @@ from .bindings import (
     prepare_inputs,
     prepare_inputs_from_jobs,
     simulate_once,
+    simulate_once_json,
 )
 from .config import (
-    normalize_arrival_config,
+    build_legacy_arrival_replay_config,
     build_native_config,
+    normalize_arrival_config,
     normalize_compilation_config,
     normalize_cutting_config,
-    normalize_policy,
     normalize_planning_config,
+    normalize_policy,
     normalize_qec_config,
     normalize_qem_config,
     normalize_quality_config,
@@ -30,8 +36,11 @@ from .config import (
 )
 from .graph import normalize_graph
 from .job_lowering import normalize_jobs
-from .interface import (
+from .runtime.session import NativeObservationArchive, NativeSimulationSession, prepare_session
+from .schema import (
+    BoundaryDescriptor,
     NativeArrivalConfig,
+    NativeArrivalReplayEntry,
     NativeCircuitCuttingConfig,
     NativeCompilationConfig,
     NativeConfig,
@@ -39,19 +48,32 @@ from .interface import (
     NativeGraphSpec,
     NativeJobSpec,
     NativeNodeSpec,
-    NativePolicyConfig,
     NativePlanningConfig,
+    NativePolicyConfig,
     NativeQECConfig,
     NativeQEMConfig,
     NativeQualityConfig,
     NativeRuntimeConfig,
+    NativeSchedulerConfig,
     NativeSimConfig,
     NativeStageTask,
     NativeSummary,
+    ObservationEvent,
+    ObservationEventKey,
+    ObservationMetrics,
+    ObservationPhase,
+    ObservationPosition,
+    ObservationRange,
+    ObservationSnapshot,
+    ObservationTarget,
+    SessionStep,
+    SessionStop,
 )
 
 __all__ = [
+    "BoundaryDescriptor",
     "NativeArrivalConfig",
+    "NativeArrivalReplayEntry",
     "NativeCircuitCuttingConfig",
     "NativeCompilationConfig",
     "NativeConfig",
@@ -59,31 +81,47 @@ __all__ = [
     "NativeGraphSpec",
     "NativeJobSpec",
     "NativeNodeSpec",
+    "NativeObservationArchive",
+    "NativePlanningConfig",
     "NativePolicyConfig",
     "NativePreparedInputs",
-    "NativePlanningConfig",
     "NativeQECConfig",
     "NativeQEMConfig",
     "NativeQualityConfig",
     "NativeRuntimeConfig",
+    "NativeSchedulerConfig",
     "NativeSimConfig",
+    "NativeSimulationSession",
     "NativeStageTask",
     "NativeSummary",
+    "ObservationEvent",
+    "ObservationEventKey",
+    "ObservationMetrics",
+    "ObservationPhase",
+    "ObservationPosition",
+    "ObservationRange",
+    "ObservationSnapshot",
+    "ObservationTarget",
+    "SessionStep",
+    "SessionStop",
+    "build_legacy_arrival_replay_config",
     "build_native_config",
     "native_available",
-    "normalize_jobs_native",
-    "prepare_inputs",
-    "prepare_inputs_from_jobs",
     "normalize_arrival_config",
     "normalize_compilation_config",
     "normalize_cutting_config",
     "normalize_graph",
     "normalize_jobs",
-    "normalize_policy",
+    "normalize_jobs_native",
     "normalize_planning_config",
+    "normalize_policy",
     "normalize_qec_config",
     "normalize_qem_config",
     "normalize_quality_config",
     "normalize_sim_config",
+    "prepare_inputs",
+    "prepare_inputs_from_jobs",
+    "prepare_session",
     "simulate_once",
+    "simulate_once_json",
 ]

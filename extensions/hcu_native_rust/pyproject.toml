@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "hcu_native_rs"
-version = "0.1.0"
-description = "Native HCU simulator skeleton"
+version = "0.2.0"
+description = "Native exact transition-system engine for HybridQC"
 requires-python = ">=3.9"
 
 [tool.maturin]

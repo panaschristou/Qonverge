@@ -1,4 +1,4 @@
-from hybridqc.simulator.workloads.profiles import list_repo_workloads, list_profiled_workloads, make_workload_jobs
+from hybridqc.workloads.profiles import list_repo_workloads, list_profiled_workloads, make_workload_jobs
 from hybridqc.problems.workloads.registry import list_workloads, build_bqm_for_workload
 
 

@@ -1,8 +1,8 @@
 import pytest
 
-from hybridqc.simulator.workloads.spec import JobSpec
+from hybridqc.workloads.spec import JobSpec
 from hybridqc.subroutines.qec import QECConfig, qec_decode_time_s
-import hybridqc.subroutines.qec as calibration
+import hybridqc.subroutines.qec.calibration as calibration
 
 
 def test_user_decode_time_controls_generic_service():

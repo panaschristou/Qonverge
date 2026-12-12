@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import math
 from typing import Dict, Optional
 
-from hybridqc.simulator.workloads.spec import Device, JobSpec, Stage
+from hybridqc.workloads.spec import Device, JobSpec, Stage
 
 CUT_PRE_STAGES: tuple[Stage, ...] = (
     "CUT_SELECT",

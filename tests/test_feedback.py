@@ -1,4 +1,4 @@
-from hybridqc.simulator.workloads.spec import JobSpec
+from hybridqc.workloads.spec import JobSpec
 from hybridqc.subroutines.qec import (
     QECConfig, ensure_qec_state, handle_after_apply, handle_after_dqc, qec_next_stage,
 )

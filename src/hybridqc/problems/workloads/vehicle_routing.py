@@ -46,9 +46,9 @@ def build_vrp_bqm(spec: VehicleRoutingSpec) -> dimod.BinaryQuadraticModel:
     for i in range(N):
         for v in range(V):
             lin[(i, v)] = lin.get((i, v), 0.0) + spec.assignment_penalty
-        for v1 in range(V):
-            for v2 in range(v1 + 1, V):
-                add_q((i, v1), (i, v2), 2.0 * spec.assignment_penalty)
+        for vehicle_a in range(V):
+            for vehicle_b in range(vehicle_a + 1, V):
+                add_q((i, vehicle_a), (i, vehicle_b), 2.0 * spec.assignment_penalty)
         offset += spec.assignment_penalty
 
     # Capacity penalty per vehicle
