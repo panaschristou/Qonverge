@@ -1,0 +1,29 @@
+name: Verify Qonverge QEC
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python package and native engine
+        run: |
+          python -m pip install ".[test]" "maturin>=1.5,<2"
+          python -m maturin build --locked --release --manifest-path extensions/hcu_native_rust/crates/hcu_native_py/Cargo.toml --out dist
+          python -m pip install dist/hcu_native_rs-*.whl
+      - name: Check the Rust engine
+        run: cargo test --locked --release --manifest-path extensions/hcu_native_rust/Cargo.toml -p hcu_native_core -- --test-threads=1
+      - name: Check Python interfaces and synthetic examples
+        run: |
+          python -m pytest -q
+          python examples/quickstart.py
+          python examples/provisioning.py
+          python examples/buffering.py
+          python examples/concurrency.py
