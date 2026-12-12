@@ -92,7 +92,7 @@ def _load_local_native_module() -> Optional[object]:
 
     link_dir = Path(tempfile.gettempdir()) / "hybridqc_native_import"
     link_dir.mkdir(parents=True, exist_ok=True)
-    link_path = link_dir / f"hcu_native_rs{ext_suffix}"
+    link_path = link_dir / f"hcu_native_rs_{os.getpid()}{ext_suffix}"
     for built in candidates:
         if not built.exists():
             continue

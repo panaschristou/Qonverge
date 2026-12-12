@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 
 import pytest
@@ -23,9 +24,21 @@ from hybridqc.subroutines.compilation import (
 )
 from hybridqc.subroutines.qec import (
     QECConfig,
+    decoder_profile,
     ensure_qec_state,
     handle_after_apply,
     handle_after_dqc,
+    normalize_decoder,
+    qec_allocation_profile,
+    qec_calibrated_model,
+    qec_stage_queue_completion_s,
+    qec_stage_queue_effective_duration_s,
+    qec_stage_queue_heavy_shared_tail_s,
+    qec_stage_queue_light_single_shared_tail_s,
+    qec_stage_queue_light_shared_resource_slack,
+    qec_stage_queue_stage_capacities,
+    qec_stage_queue_retention_s,
+    qec_uses_shared_resource_slack_fluid,
     qec_decode_time_s,
     qec_code_stats,
     qec_feedback_bytes,
@@ -296,6 +309,478 @@ def test_qec_full_stage_helper_excludes_experimental_windowed_models() -> None:
     assert not qec_uses_full_stage(QECConfig(enabled=True, model="predictive_windowed_qec"))
 
 
+def test_qec_accepts_bp_osd_and_belief_find_decoder_profiles() -> None:
+    for decoder in ("bp_osd", "belief_find"):
+        cfg = QECConfig(enabled=True, decoder=decoder, code_family="toric_surface", code_distance=5)
+
+        validate_qec_config(cfg)
+
+        assert normalize_decoder(decoder) == decoder
+        assert decoder_profile(decoder).default_decode_device == "CPU"
+
+    job = JobSpec(job_id=46, dqc_logical_qubits=4)
+    bp_cfg = QECConfig(
+        enabled=True,
+        decoder="bp_osd",
+        code_family="qldpc_hgp",
+        code_distance=7,
+        bp_iterations=40,
+        bp_osd_order=2,
+        calibration_version="generic",
+    )
+    base_cfg = QECConfig(
+        enabled=True,
+        decoder="bp_osd",
+        code_family="qldpc_hgp",
+        code_distance=7,
+        bp_iterations=20,
+        bp_osd_order=0,
+        calibration_version="generic",
+    )
+
+    assert qec_decode_time_s(job, bp_cfg, base_decode_s=10e-6) > qec_decode_time_s(
+        JobSpec(job_id=47, dqc_logical_qubits=4),
+        base_cfg,
+        base_decode_s=10e-6,
+    )
+
+
+def test_qec_generic_runtime_can_be_forced_for_theoretical_fallback() -> None:
+    job = JobSpec(job_id=52, dqc_logical_qubits=1)
+    cfg = QECConfig(
+        enabled=True,
+        decoder="mwpm",
+        code_family="surface_rotated",
+        code_distance=7,
+        rounds=14,
+        decode_batch_syndromes=128,
+        calibration_version="generic",
+    )
+
+    decode_s = qec_decode_time_s(job, cfg, base_decode_s=10e-6)
+
+    assert decode_s == pytest.approx(2.2733166849341514e-7)
+    assert "qec_calibration_source" not in job.meta
+
+
+def test_qec_stage_queue_completion_overlaps_round_arrivals_with_stage_drain() -> None:
+    completion = qec_stage_queue_completion_s(
+        rounds=3,
+        cycle_s=1.0,
+        readout_s=0.1,
+        syndrome_tx_s=0.2,
+        decode_s=2.0,
+        feedback_tx_s=0.2,
+        apply_s=0.1,
+    )
+
+    assert completion == pytest.approx(7.6)
+
+
+def test_qec_stage_queue_completion_can_couple_decode_endpoint_lane() -> None:
+    uncoupled = qec_stage_queue_completion_s(
+        rounds=3,
+        cycle_s=1.0,
+        readout_s=0.1,
+        syndrome_tx_s=0.4,
+        decode_s=2.0,
+        feedback_tx_s=0.6,
+        apply_s=0.1,
+    )
+    coupled = qec_stage_queue_completion_s(
+        rounds=3,
+        cycle_s=1.0,
+        readout_s=0.1,
+        syndrome_tx_s=0.4,
+        decode_s=2.0,
+        feedback_tx_s=0.6,
+        apply_s=0.1,
+        couple_decode_endpoint=True,
+    )
+    half_coupled = qec_stage_queue_completion_s(
+        rounds=3,
+        cycle_s=1.0,
+        readout_s=0.1,
+        syndrome_tx_s=0.4,
+        decode_s=2.0,
+        feedback_tx_s=0.6,
+        apply_s=0.1,
+        couple_decode_endpoint=True,
+        decode_endpoint_coupling=0.5,
+    )
+
+    assert uncoupled == pytest.approx(8.2)
+    assert coupled == pytest.approx(10.2)
+    assert half_coupled == pytest.approx(9.2)
+
+
+def test_qec_stage_queue_effective_duration_blends_light_and_heavy_regimes() -> None:
+    light = qec_stage_queue_effective_duration_s(
+        nominal_s=8.0,
+        protected_s=4.5,
+        completion_s=6.5,
+        rounds=100.0,
+        ctrl_s=0.02,
+        decode_s=0.02,
+        syndrome_link_s=0.02,
+        feedback_link_s=0.005,
+    )
+    light_guard = 8.0 + (6.5 - 4.5)
+    assert 6.5 <= light < light_guard
+
+    heavy = qec_stage_queue_effective_duration_s(
+        nominal_s=8.0,
+        protected_s=4.5,
+        completion_s=60.0,
+        rounds=100.0,
+        ctrl_s=0.02,
+        decode_s=1.0,
+        syndrome_link_s=0.02,
+        feedback_link_s=0.005,
+    )
+    assert heavy == pytest.approx(8.0 + (60.0 - 4.5))
+
+
+def test_qec_stage_queue_effective_duration_adds_bounded_downstream_backpressure() -> None:
+    baseline = qec_stage_queue_effective_duration_s(
+        nominal_s=8.0,
+        protected_s=4.5,
+        completion_s=20.0,
+        rounds=100.0,
+        ctrl_s=0.02,
+        decode_s=0.2,
+        syndrome_link_s=0.02,
+        feedback_link_s=0.005,
+    )
+    corrected = qec_stage_queue_effective_duration_s(
+        nominal_s=8.0,
+        protected_s=4.5,
+        completion_s=20.0,
+        rounds=100.0,
+        ctrl_s=0.02,
+        decode_s=0.2,
+        syndrome_link_s=0.02,
+        feedback_link_s=0.005,
+        downstream_backpressure_s=4.0,
+        downstream_backpressure_weight=0.5,
+    )
+
+    assert corrected == pytest.approx(baseline + 2.0)
+
+
+def test_qec_stage_queue_retention_accounts_for_light_qec_concurrency() -> None:
+    no_overlap = qec_stage_queue_retention_s(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=1,
+        dqc_queue_pressure=4.0,
+        dqc_queue_density=4.0,
+        dqc_population_pressure=4.0,
+    )
+    assert no_overlap == pytest.approx(0.0)
+
+    no_backlog = qec_stage_queue_retention_s(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=4,
+        dqc_queue_pressure=1.0,
+        dqc_queue_density=4.0,
+        dqc_population_pressure=4.0,
+    )
+    assert no_backlog == pytest.approx(0.0)
+
+    sparse_backlog = qec_stage_queue_retention_s(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=4,
+        dqc_queue_pressure=4.0,
+        dqc_queue_density=0.9,
+        dqc_population_pressure=4.0,
+    )
+    assert sparse_backlog == pytest.approx(0.0)
+
+    finite_population = qec_stage_queue_retention_s(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=4,
+        dqc_queue_pressure=4.0,
+        dqc_queue_density=4.0,
+        dqc_population_pressure=1.0,
+    )
+    assert finite_population == pytest.approx(0.0)
+
+    n2_overlap = qec_stage_queue_retention_s(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=2,
+        dqc_queue_pressure=2.0,
+        dqc_queue_density=1.8,
+        dqc_population_pressure=2.0,
+    )
+    n4_overlap = qec_stage_queue_retention_s(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=4,
+        dqc_queue_pressure=4.0,
+        dqc_queue_density=2.5,
+        dqc_population_pressure=4.0,
+    )
+
+    assert 0.0 < n2_overlap < n4_overlap
+    assert n4_overlap < 10.0
+
+
+def test_qec_stage_queue_retention_population_log_variant_scales_with_replication() -> None:
+    common = dict(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=4,
+        dqc_queue_pressure=2.0,
+        dqc_queue_density=1.6,
+    )
+    saturated_n2 = qec_stage_queue_retention_s(
+        **common,
+        dqc_population_pressure=2.0,
+    )
+    saturated_n4 = qec_stage_queue_retention_s(
+        **common,
+        dqc_population_pressure=4.0,
+    )
+    log_n2 = qec_stage_queue_retention_s(
+        **common,
+        dqc_population_pressure=2.0,
+        retention_variant="population_log",
+    )
+    log_n4 = qec_stage_queue_retention_s(
+        **common,
+        dqc_population_pressure=4.0,
+        retention_variant="population_log",
+    )
+
+    assert saturated_n2 == pytest.approx(saturated_n4)
+    assert log_n2 == pytest.approx(saturated_n2)
+    assert log_n4 > saturated_n4
+    assert log_n4 <= 10.0
+
+
+def test_qec_stage_queue_retention_tail_variant_boosts_dense_queue_pressure() -> None:
+    common = dict(
+        rounds=200.0,
+        qec_service_s=10.0,
+        protected_s=40.0,
+        completion_s=40.0,
+        active_dqc=4,
+        dqc_queue_density=1.6,
+        dqc_population_pressure=4.0,
+    )
+    base = qec_stage_queue_retention_s(
+        **common,
+        dqc_queue_pressure=2.0,
+    )
+    tail = qec_stage_queue_retention_s(
+        **common,
+        dqc_queue_pressure=4.0,
+        retention_variant="tail_boost",
+    )
+
+    assert tail > base
+    assert tail <= 10.0
+
+
+def test_qec_stage_queue_retention_lightcap_boosts_light_not_heavy_qec() -> None:
+    common = dict(
+        rounds=200.0,
+        qec_service_s=10.0,
+        completion_s=40.0,
+        active_dqc=4,
+        dqc_queue_pressure=4.0,
+        dqc_queue_density=2.5,
+        dqc_population_pressure=4.0,
+    )
+    light_base = qec_stage_queue_retention_s(
+        **common,
+        protected_s=40.0,
+    )
+    light_cap = qec_stage_queue_retention_s(
+        **common,
+        protected_s=40.0,
+        retention_variant="light_load_cap",
+    )
+    heavy_base = qec_stage_queue_retention_s(
+        **common,
+        protected_s=1.0,
+    )
+    heavy_cap = qec_stage_queue_retention_s(
+        **common,
+        protected_s=1.0,
+        retention_variant="light_load_cap",
+    )
+
+    assert light_cap > light_base
+    assert heavy_cap == pytest.approx(heavy_base, rel=0.03)
+
+
+def test_qec_shared_resource_slack_mode_uses_host_parallelism() -> None:
+    cfg = QECConfig(enabled=True, model="fluid_shared_resource_slack")
+    assert qec_uses_shared_resource_slack_fluid(cfg)
+
+    shared = qec_stage_queue_stage_capacities(
+        decode_resource_base="CPU",
+        ctrl_capacity=1.0,
+        decode_capacity=32.0,
+        shared_resource_slack=True,
+    )
+    single_lane = qec_stage_queue_stage_capacities(
+        decode_resource_base="CPU",
+        ctrl_capacity=1.0,
+        decode_capacity=32.0,
+        shared_resource_slack=False,
+    )
+
+    assert shared["decode_capacity"] == pytest.approx(32.0)
+    assert shared["syndrome_link_capacity"] == pytest.approx(32.0)
+    assert shared["feedback_link_capacity"] == pytest.approx(32.0)
+    assert shared["decode_endpoint_coupling"] == pytest.approx(0.0)
+    assert single_lane["syndrome_link_capacity"] == pytest.approx(1.0)
+    assert single_lane["feedback_link_capacity"] == pytest.approx(1.0)
+
+
+def test_qec_auto_stage_queue_slack_only_applies_to_light_shared_decode() -> None:
+    assert qec_stage_queue_light_shared_resource_slack(
+        decode_resource_base="CPU",
+        decode_s=0.9e-6,
+        syndrome_link_s=3.8e-6,
+        feedback_link_s=3.8e-6,
+    )
+    assert not qec_stage_queue_light_shared_resource_slack(
+        decode_resource_base="CPU",
+        decode_s=15.0e-6,
+        syndrome_link_s=3.8e-6,
+        feedback_link_s=3.8e-6,
+    )
+    assert not qec_stage_queue_light_shared_resource_slack(
+        decode_resource_base="QEC_DEDICATED",
+        decode_s=0.9e-6,
+        syndrome_link_s=3.8e-6,
+        feedback_link_s=3.8e-6,
+    )
+
+    auto_light = qec_stage_queue_stage_capacities(
+        decode_resource_base="CPU",
+        ctrl_capacity=1.0,
+        decode_capacity=32.0,
+        auto_shared_resource_slack=True,
+        decode_s=0.9e-6,
+        syndrome_link_s=3.8e-6,
+        feedback_link_s=3.8e-6,
+    )
+    auto_heavy = qec_stage_queue_stage_capacities(
+        decode_resource_base="CPU",
+        ctrl_capacity=1.0,
+        decode_capacity=32.0,
+        auto_shared_resource_slack=True,
+        decode_s=15.0e-6,
+        syndrome_link_s=3.8e-6,
+        feedback_link_s=3.8e-6,
+    )
+
+    assert auto_light["syndrome_link_capacity"] == pytest.approx(32.0)
+    assert auto_light["decode_endpoint_coupling"] == pytest.approx(0.0)
+    assert auto_heavy["syndrome_link_capacity"] == pytest.approx(1.0)
+    assert auto_heavy["decode_endpoint_coupling"] > 0.0
+
+
+def test_qec_auto_stage_queue_heavy_tail_only_applies_to_replicated_heavy_shared_decode() -> None:
+    light_tail = qec_stage_queue_heavy_shared_tail_s(
+        decode_resource_base="CPU",
+        qec_service_s=100.0,
+        decode_s=5.0,
+        syndrome_link_s=30.0,
+        feedback_link_s=30.0,
+        dqc_population_pressure=2.0,
+    )
+    n1_tail = qec_stage_queue_heavy_shared_tail_s(
+        decode_resource_base="CPU",
+        qec_service_s=100.0,
+        decode_s=80.0,
+        syndrome_link_s=10.0,
+        feedback_link_s=10.0,
+        dqc_population_pressure=1.0,
+    )
+    dedicated_tail = qec_stage_queue_heavy_shared_tail_s(
+        decode_resource_base="QEC_DEDICATED",
+        qec_service_s=100.0,
+        decode_s=80.0,
+        syndrome_link_s=10.0,
+        feedback_link_s=10.0,
+        dqc_population_pressure=2.0,
+    )
+    cpu_tail = qec_stage_queue_heavy_shared_tail_s(
+        decode_resource_base="CPU",
+        qec_service_s=100.0,
+        decode_s=80.0,
+        syndrome_link_s=10.0,
+        feedback_link_s=10.0,
+        dqc_population_pressure=2.0,
+    )
+    gpu_tail = qec_stage_queue_heavy_shared_tail_s(
+        decode_resource_base="GPU",
+        qec_service_s=100.0,
+        decode_s=80.0,
+        syndrome_link_s=10.0,
+        feedback_link_s=10.0,
+        dqc_population_pressure=2.0,
+    )
+
+    assert light_tail == pytest.approx(0.0)
+    assert n1_tail == pytest.approx(0.0)
+    assert dedicated_tail == pytest.approx(0.0)
+    assert 0.0 < cpu_tail < gpu_tail
+    assert gpu_tail <= 40.0
+
+
+def test_qec_auto_stage_queue_light_single_tail_only_applies_to_single_light_shared_decode() -> None:
+    light_single = qec_stage_queue_light_single_shared_tail_s(
+        decode_resource_base="CPU",
+        decode_s=5.0,
+        syndrome_link_s=15.0,
+        feedback_link_s=15.0,
+        dqc_population_pressure=1.0,
+    )
+    replicated = qec_stage_queue_light_single_shared_tail_s(
+        decode_resource_base="CPU",
+        decode_s=5.0,
+        syndrome_link_s=15.0,
+        feedback_link_s=15.0,
+        dqc_population_pressure=2.0,
+    )
+    heavy_single = qec_stage_queue_light_single_shared_tail_s(
+        decode_resource_base="CPU",
+        decode_s=20.0,
+        syndrome_link_s=15.0,
+        feedback_link_s=15.0,
+        dqc_population_pressure=1.0,
+    )
+
+    assert light_single == pytest.approx(3.0)
+    assert replicated == pytest.approx(0.0)
+    assert heavy_single == pytest.approx(0.0)
+
+
 def test_qec_windowed_streaming_decoder_knobs_affect_runtime_and_state() -> None:
     job = JobSpec(job_id=44, dqc_logical_qubits=4, dqc_num_circuits=8, dqc_shots=64)
     cfg = QECConfig(
@@ -322,15 +807,16 @@ def test_qec_windowed_streaming_decoder_knobs_affect_runtime_and_state() -> None
     assert decode_s > 0.0
     assert decode_s < qec_decode_time_s(
         JobSpec(job_id=45, dqc_logical_qubits=4, dqc_num_circuits=8, dqc_shots=64),
-        QECConfig(
-            enabled=True,
-            model="full_stage",
-            decoder="mwpm",
-            code_family="surface_rotated",
-            code_distance=7,
-        ),
-        base_decode_s=20e-6,
-    )
+            QECConfig(
+                enabled=True,
+                model="full_stage",
+                decoder="mwpm",
+                code_family="surface_rotated",
+                code_distance=7,
+                calibration_version="generic",
+            ),
+            base_decode_s=20e-6,
+        )
     assert job.meta["qec_model"] == "windowed_qec"
     assert job.meta["qec_window_rounds"] == 6
     assert job.meta["qec_overlap_rounds"] == 2

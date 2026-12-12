@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import copy
 import csv
 import heapq
+import math
 import random
 
 from hybridqc.simulator.workloads.arrivals import MMPP2Cfg, generate_mmpp2_arrivals, generate_poisson_arrivals
@@ -33,11 +34,24 @@ from hybridqc.subroutines.qec_runtime import (
     handle_after_dqc,
     qec_decode_time_s,
     qec_next_stage,
+    qec_stage_queue_decode_endpoint_coupling,
+    qec_stage_queue_completion_s,
+    qec_stage_queue_downstream_backpressure_weight,
+    qec_stage_queue_effective_duration_s,
+    qec_stage_queue_heavy_shared_tail_s,
+    qec_stage_queue_light_single_shared_tail_s,
+    qec_stage_queue_retention_s,
+    qec_stage_queue_retention_variant,
+    qec_stage_queue_stage_capacities,
     qec_syndrome_bytes,
     qec_feedback_bytes,
+    qec_uses_auto_stage_queue_fluid,
+    qec_uses_chunked_stage_queue_fluid,
     qec_uses_dynamic_fluid,
     qec_uses_fluid,
     qec_uses_full_stage,
+    qec_uses_shared_resource_slack_fluid,
+    qec_uses_stage_queue_fluid,
 )
 from hybridqc.subroutines.registry import SUBROUTINE_STAGE_GROUPS
 from hybridqc.subroutines.compilation import (
@@ -106,6 +120,7 @@ from hybridqc.hcu.runtime_profiles import (
     StageRuntimeModel,
 )
 from hybridqc.hcu.topology import HCUCompleteGraph
+from hybridqc.simulator.grounding import GroundingContext
 from hybridqc.subroutines.quality import (
     BacklogAwareLoadSheddingModel,
     QualityModelBase,
@@ -208,6 +223,7 @@ class HCUGraphSim:
         self.cutting_cfg = cutting
         self.qem_cfg = qem
         self.rng = random.Random(cfg.seed)
+        self.grounding = GroundingContext.from_config(cfg)
         self.quality_model = quality_model
         self.allow_qpu_link = allow_qpu_link
 
@@ -802,29 +818,165 @@ class HCUGraphSim:
             self.qec_fluid_rho_peak[key] = max(self.qec_fluid_rho_peak.get(key, 0.0), rho)
 
     def _qec_fluid_round_demands(self, job: JobSpec) -> Dict[str, float]:
-        readout = self.control_runtime_model.qec_ctrl_readout_time_s(self.qec_cfg)
-        apply = self.control_runtime_model.qec_ctrl_apply_time_s(self.qec_cfg)
+        ctrl_node = self._get_ctrl_node(job, "DQC_CTRL")
+        readout = self.grounding.expected_stage_duration(
+            stage="QEC_READOUT",
+            resource=ctrl_node,
+            base_duration_s=self.control_runtime_model.qec_ctrl_readout_time_s(self.qec_cfg),
+        )
+        apply = self.grounding.expected_stage_duration(
+            stage="QEC_CTRL_APPLY",
+            resource=ctrl_node,
+            base_duration_s=self.control_runtime_model.qec_ctrl_apply_time_s(self.qec_cfg),
+        )
         decode_base_s = self.control_runtime_model.qec_decode_time_s(self.qec_cfg)
         warm_prev = bool(job.meta.get("qec_decode_warm", False))
         if not warm_prev:
             job.meta["qec_decode_warm"] = True
-        decode = qec_decode_time_s(job, self.qec_cfg, decode_base_s, track_state=False)
+        decode_nominal = qec_decode_time_s(job, self.qec_cfg, decode_base_s, track_state=False)
         if not warm_prev:
             del job.meta["qec_decode_warm"]
         decode_base = self._base_node_name(self.qec_cfg.decode_device)
+        decode_device = self._pick_host_node(decode_base)
+        decode = self.grounding.expected_stage_duration(
+            stage="QEC_DECODE",
+            resource=decode_device,
+            base_duration_s=decode_nominal,
+        )
         syndrome_tx = 0.0
         feedback_tx = 0.0
         if decode_base != "DQC_CTRL":
-            dqc_ctrl = self._get_ctrl_node(job, "DQC_CTRL")
-            host = self._pick_host_node(decode_base)
-            syndrome_tx = self.graph.edge_time_s(dqc_ctrl, host, qec_syndrome_bytes(job, self.qec_cfg))
-            feedback_tx = self.graph.edge_time_s(host, dqc_ctrl, qec_feedback_bytes(job, self.qec_cfg))
+            host = decode_device
+            syndrome_base = self.graph.edge_time_s(ctrl_node, host, qec_syndrome_bytes(job, self.qec_cfg))
+            syndrome_link = self.grounding.expected_link_duration(
+                stage="QEC_SYNDROME_TX",
+                src=ctrl_node,
+                dst=host,
+                payload_bytes=qec_syndrome_bytes(job, self.qec_cfg),
+                base_transfer_s=syndrome_base,
+            )
+            syndrome_tx = self.grounding.expected_stage_duration(
+                stage="QEC_SYNDROME_TX",
+                resource=host,
+                base_duration_s=syndrome_link,
+            )
+            feedback_base = self.graph.edge_time_s(host, ctrl_node, qec_feedback_bytes(job, self.qec_cfg))
+            feedback_link = self.grounding.expected_link_duration(
+                stage="QEC_FEEDBACK_TX",
+                src=host,
+                dst=ctrl_node,
+                payload_bytes=qec_feedback_bytes(job, self.qec_cfg),
+                base_transfer_s=feedback_base,
+            )
+            feedback_tx = self.grounding.expected_stage_duration(
+                stage="QEC_FEEDBACK_TX",
+                resource=host,
+                base_duration_s=feedback_link,
+            )
         return {
             "ctrl": max(0.0, readout + apply),
             "decode": max(0.0, decode),
             "syndrome_link": max(0.0, syndrome_tx),
             "feedback_link": max(0.0, feedback_tx),
         }
+
+    def _qec_fluid_stage_queue_completion_s(
+        self,
+        job: JobSpec,
+        rounds: int,
+        *,
+        decode_endpoint_coupling: Optional[float] = None,
+    ) -> float:
+        ctrl_node = self._get_ctrl_node(job, "DQC_CTRL")
+        readout = self.grounding.expected_stage_duration(
+            stage="QEC_READOUT",
+            resource=ctrl_node,
+            base_duration_s=self.control_runtime_model.qec_ctrl_readout_time_s(self.qec_cfg),
+        )
+        apply = self.grounding.expected_stage_duration(
+            stage="QEC_CTRL_APPLY",
+            resource=ctrl_node,
+            base_duration_s=self.control_runtime_model.qec_ctrl_apply_time_s(self.qec_cfg),
+        )
+        decode_base_s = self.control_runtime_model.qec_decode_time_s(self.qec_cfg)
+        warm_prev = bool(job.meta.get("qec_decode_warm", False))
+        if not warm_prev:
+            job.meta["qec_decode_warm"] = True
+        decode_nominal = qec_decode_time_s(job, self.qec_cfg, decode_base_s, track_state=False)
+        if not warm_prev:
+            del job.meta["qec_decode_warm"]
+
+        decode_base = self._base_node_name(self.qec_cfg.decode_device)
+        decode_device = self._pick_host_node(decode_base)
+        decode = self.grounding.expected_stage_duration(
+            stage="QEC_DECODE",
+            resource=decode_device,
+            base_duration_s=decode_nominal,
+        )
+        syndrome_tx = 0.0
+        feedback_tx = 0.0
+        if decode_base != "DQC_CTRL":
+            host = decode_device
+            syndrome_base = self.graph.edge_time_s(ctrl_node, host, qec_syndrome_bytes(job, self.qec_cfg))
+            syndrome_link = self.grounding.expected_link_duration(
+                stage="QEC_SYNDROME_TX",
+                src=ctrl_node,
+                dst=host,
+                payload_bytes=qec_syndrome_bytes(job, self.qec_cfg),
+                base_transfer_s=syndrome_base,
+            )
+            syndrome_tx = self.grounding.expected_stage_duration(
+                stage="QEC_SYNDROME_TX",
+                resource=host,
+                base_duration_s=syndrome_link,
+            )
+            feedback_base = self.graph.edge_time_s(host, ctrl_node, qec_feedback_bytes(job, self.qec_cfg))
+            feedback_link = self.grounding.expected_link_duration(
+                stage="QEC_FEEDBACK_TX",
+                src=host,
+                dst=ctrl_node,
+                payload_bytes=qec_feedback_bytes(job, self.qec_cfg),
+                base_transfer_s=feedback_base,
+            )
+            feedback_tx = self.grounding.expected_stage_duration(
+                stage="QEC_FEEDBACK_TX",
+                resource=host,
+                base_duration_s=feedback_link,
+            )
+
+        capacities = qec_stage_queue_stage_capacities(
+            decode_resource_base=decode_base,
+            ctrl_capacity=float(self._qec_fluid_capacity("ctrl")),
+            decode_capacity=float(self._qec_fluid_capacity("decode")),
+            shared_resource_slack=qec_uses_shared_resource_slack_fluid(self.qec_cfg),
+            auto_shared_resource_slack=qec_uses_auto_stage_queue_fluid(self.qec_cfg),
+            decode_s=decode,
+            syndrome_link_s=syndrome_tx,
+            feedback_link_s=feedback_tx,
+        )
+        if decode_endpoint_coupling is None:
+            decode_endpoint_coupling = capacities["decode_endpoint_coupling"]
+        capacities["decode_endpoint_coupling"] = float(decode_endpoint_coupling)
+
+        return qec_stage_queue_completion_s(
+            rounds=max(1, int(rounds)),
+            cycle_s=self._qec_effective_cycle_s(job),
+            readout_s=readout,
+            syndrome_tx_s=syndrome_tx,
+            decode_s=decode,
+            feedback_tx_s=feedback_tx,
+            apply_s=apply,
+            ctrl_capacity=int(capacities["ctrl_capacity"]),
+            syndrome_link_capacity=int(capacities["syndrome_link_capacity"]),
+            decode_capacity=int(capacities["decode_capacity"]),
+            feedback_link_capacity=int(capacities["feedback_link_capacity"]),
+            backlog_limit=int(self.qec_cfg.backlog_limit),
+            couple_decode_endpoint=(
+                float(capacities["decode_endpoint_coupling"]) > 0.0
+                and (syndrome_tx + feedback_tx) > 0.0
+            ),
+            decode_endpoint_coupling=float(capacities["decode_endpoint_coupling"]),
+        )
 
     def _qec_fluid_stage_rho(self, task: Task) -> float:
         if not self._qec_is_fluid():
@@ -895,6 +1047,110 @@ class HCUGraphSim:
 
         demands = self._qec_fluid_round_demands(job)
         cycle_s = self._qec_effective_cycle_s(job)
+        warm_extra = 0.0
+        if str(self.qec_cfg.decoder).startswith("neural_") and not bool(job.meta.get("qec_fluid_decode_warm", False)):
+            warm_extra = max(0.0, float(self.qec_cfg.neural_model_load_s))
+            job.meta["qec_fluid_decode_warm"] = True
+
+        if qec_uses_stage_queue_fluid(self.qec_cfg):
+            stage_rounds = max(1, int(math.ceil(rounds_eff)))
+            completion_s = self._qec_fluid_stage_queue_completion_s(job, stage_rounds)
+            completion_uncoupled_s = self._qec_fluid_stage_queue_completion_s(
+                job,
+                stage_rounds,
+                decode_endpoint_coupling=0.0,
+            )
+            decode_base = self._base_node_name(self.qec_cfg.decode_device)
+            backpressure_weight = qec_stage_queue_downstream_backpressure_weight(
+                decode_base,
+                decode_capacity=float(self._qec_fluid_capacity("decode")),
+            )
+            extra = max(0.0, completion_s - qec_total_exec) + warm_extra
+            effective_s = qec_stage_queue_effective_duration_s(
+                nominal_s=nominal,
+                protected_s=qec_total_exec,
+                completion_s=completion_s,
+                rounds=rounds_eff,
+                ctrl_s=demands["ctrl"],
+                decode_s=demands["decode"],
+                syndrome_link_s=demands["syndrome_link"],
+                feedback_link_s=demands["feedback_link"],
+                downstream_backpressure_s=max(0.0, completion_s - completion_uncoupled_s),
+                downstream_backpressure_weight=backpressure_weight,
+            )
+            qec_service_s = rounds_eff * (
+                demands["ctrl"]
+                + demands["decode"]
+                + demands["syndrome_link"]
+                + demands["feedback_link"]
+            )
+            retention_s = 0.0
+            if qec_uses_chunked_stage_queue_fluid(self.qec_cfg):
+                dqc_names = self._group_names("DQC")
+                dqc_capacity = float(max(1, len(dqc_names)))
+                dqc_queue_pressure = float(self.queue_plus_running("DQC")) / dqc_capacity
+                dqc_queue_density = (
+                    sum(float(self.queue_area.get(name, 0.0)) for name in dqc_names)
+                    / max(1e-12, float(self.now))
+                    / dqc_capacity
+                    if self.now > 0.0
+                    else 0.0
+                )
+                workload_classes = {
+                    str(getattr(job, "workload", "") or "")
+                    for job in self.jobs
+                    if str(getattr(job, "workload", "") or "")
+                }
+                population_baseline = float(max(1, len(workload_classes)))
+                dqc_population_pressure = float(max(1, len(self.jobs))) / max(
+                    dqc_capacity,
+                    population_baseline,
+                )
+                retention_s = qec_stage_queue_retention_s(
+                    rounds=rounds_eff,
+                    qec_service_s=qec_service_s,
+                    protected_s=qec_total_exec,
+                    completion_s=completion_s,
+                    active_dqc=self._qec_fluid_active_dqc + 1,
+                    dqc_queue_pressure=dqc_queue_pressure,
+                    dqc_queue_density=dqc_queue_density,
+                    dqc_population_pressure=dqc_population_pressure,
+                    retention_variant=qec_stage_queue_retention_variant(self.qec_cfg),
+                )
+                if qec_uses_auto_stage_queue_fluid(self.qec_cfg):
+                    retention_s += qec_stage_queue_light_single_shared_tail_s(
+                        decode_resource_base=decode_base,
+                        decode_s=rounds_eff * demands["decode"],
+                        syndrome_link_s=rounds_eff * demands["syndrome_link"],
+                        feedback_link_s=rounds_eff * demands["feedback_link"],
+                        dqc_population_pressure=dqc_population_pressure,
+                    )
+                    retention_s += qec_stage_queue_heavy_shared_tail_s(
+                        decode_resource_base=decode_base,
+                        qec_service_s=qec_service_s,
+                        decode_s=rounds_eff * demands["decode"],
+                        syndrome_link_s=rounds_eff * demands["syndrome_link"],
+                        feedback_link_s=rounds_eff * demands["feedback_link"],
+                        dqc_population_pressure=dqc_population_pressure,
+                    )
+            task.duration_s = effective_s + warm_extra + retention_s
+
+            self.qec_fluid_stall_overhead_s += extra + retention_s
+            self.qec_fluid_rounds_total += rounds_eff
+            rate_hz = rounds_eff / max(1e-12, qec_total_exec)
+            for key, val in demands.items():
+                self.qec_fluid_service_equiv_s[key] = self.qec_fluid_service_equiv_s.get(key, 0.0) + (rounds_eff * val)
+                cap = self._qec_fluid_capacity(key)
+                rho = (val * rate_hz / cap) if cap > 0.0 else 0.0
+                rho = max(0.0, min(rho, float(self.qec_cfg.fluid_max_rho)))
+                self.qec_fluid_rho[key] = rho
+                self.qec_fluid_rho_peak[key] = max(self.qec_fluid_rho_peak.get(key, 0.0), rho)
+            if warm_extra > 0.0:
+                self.qec_fluid_service_equiv_s["decode"] = self.qec_fluid_service_equiv_s.get("decode", 0.0) + warm_extra
+            self._qec_fluid_active_dqc += 1
+            self._qec_fluid_active_dqc_peak = max(self._qec_fluid_active_dqc_peak, self._qec_fluid_active_dqc)
+            return
+
         if not qec_uses_dynamic_fluid(self.qec_cfg) and not self._qec_fluid_precomputed_ready:
             ref_rate_hz = float(self.qec_cfg.fluid_reference_active_dqc) / cycle_s
             for key in self.qec_fluid_rho:
@@ -911,10 +1167,6 @@ class HCUGraphSim:
         ) * self._qec_fluid_penalty(rho)
         stall_per_round = max(0.0, per_round_critical - cycle_s)
         extra = rounds_eff * stall_per_round
-        warm_extra = 0.0
-        if str(self.qec_cfg.decoder).startswith("neural_") and not bool(job.meta.get("qec_fluid_decode_warm", False)):
-            warm_extra = max(0.0, float(self.qec_cfg.neural_model_load_s))
-            job.meta["qec_fluid_decode_warm"] = True
         task.duration_s = nominal + extra + warm_extra
 
         self.qec_fluid_stall_overhead_s += extra + warm_extra
@@ -1433,6 +1685,11 @@ class HCUGraphSim:
                                     "end_s": self.now + task.duration_s,
                                     "duration_s": task.duration_s,
                                     "wait_s": wait_s,
+                                    **(
+                                        {"grounding": copy.deepcopy(task.info["grounding"])}
+                                        if isinstance(task.info, dict) and "grounding" in task.info
+                                        else {}
+                                    ),
                                 }
                             )
                     else:
@@ -1455,6 +1712,11 @@ class HCUGraphSim:
                                     "end_s": self.now + task.duration_s,
                                     "duration_s": task.duration_s,
                                     "wait_s": wait_s,
+                                    **(
+                                        {"grounding": copy.deepcopy(task.info["grounding"])}
+                                        if isinstance(task.info, dict) and "grounding" in task.info
+                                        else {}
+                                    ),
                                 }
                             )
 
@@ -1493,8 +1755,66 @@ class HCUGraphSim:
         if r.memory_in_use_gb < -1e-9 or r.qubits_in_use < 0:
             raise RuntimeError("Resource capacity underflow")
 
-    def _stage_device_and_duration(self, job: JobSpec, stage: Stage) -> tuple[Device, float]:
-        return resolve_stage_device_and_duration(
+    def _pending_grounding_trace(self, job: JobSpec, stage: Stage) -> Dict[str, Any]:
+        traces = job.meta.setdefault("_grounding_pending_traces", {})
+        stage_traces = traces.setdefault(stage, [])
+        if stage_traces:
+            return stage_traces[-1]
+        trace: Dict[str, Any] = {}
+        stage_traces.append(trace)
+        return trace
+
+    def _pop_grounding_trace(self, job: JobSpec, stage: Stage) -> Dict[str, Any]:
+        traces = job.meta.get("_grounding_pending_traces", {})
+        stage_traces = traces.get(stage, []) if isinstance(traces, dict) else []
+        if not stage_traces:
+            return {}
+        trace = stage_traces.pop(0)
+        if not stage_traces and isinstance(traces, dict):
+            traces.pop(stage, None)
+        if isinstance(traces, dict) and not traces:
+            job.meta.pop("_grounding_pending_traces", None)
+        return dict(trace)
+
+    def _task_info(self, job: JobSpec, stage: Stage) -> Dict[str, Any]:
+        info: Dict[str, Any] = {}
+        if "logical_parent_job_id" in job.meta:
+            info["logical_parent_job_id"] = int(job.meta["logical_parent_job_id"])
+        grounding_trace = self._pop_grounding_trace(job, stage)
+        if grounding_trace:
+            info["grounding"] = grounding_trace
+        return info
+
+    def _stage_device_and_duration(
+        self,
+        job: JobSpec,
+        stage: Stage,
+        *,
+        record_grounding_trace: bool = True,
+    ) -> tuple[Device, float]:
+        def adjust_link_time(
+            link_job: JobSpec,
+            link_stage: Stage,
+            src: Device,
+            dst: Device,
+            payload: int,
+            base_s: float,
+        ) -> float:
+            final_s, link_trace = self.grounding.apply_link(
+                job=link_job,
+                stage=link_stage,
+                src=src,
+                dst=dst,
+                payload_bytes=payload,
+                base_transfer_s=base_s,
+                now_s=self.now,
+            )
+            if record_grounding_trace and link_trace:
+                trace = self._pending_grounding_trace(link_job, link_stage)
+                trace["link"] = link_trace
+            return final_s
+
+        dev, dur = resolve_stage_device_and_duration(
             job=job,
             stage=stage,
             host_model=self.host_model,
@@ -1517,7 +1837,19 @@ class HCUGraphSim:
             track_payload=self._track_payload,
             prepare_dqc_exec=self._prepare_dqc_exec,
             prepare_qec_round_exec=self._prepare_qec_round_exec,
+            adjust_link_time=adjust_link_time,
         )
+        final_dur, stage_trace = self.grounding.apply_stage(
+            job=job,
+            stage=stage,
+            resource=dev,
+            base_duration_s=dur,
+            now_s=self.now,
+        )
+        if record_grounding_trace and stage_trace:
+            trace = self._pending_grounding_trace(job, stage)
+            trace.update(stage_trace)
+        return dev, final_dur
 
     def _dqc_exec_multiplier(self, job: JobSpec) -> float:
         mult = 1.0
@@ -1582,9 +1914,7 @@ class HCUGraphSim:
             note_send_dqc(job, self.compilation_cfg)
         dev, dur = self._stage_device_and_duration(job, stage)
         mem_gb, qubits = self._task_requirements(job, stage, dev)
-        info: Dict[str, Any] = {}
-        if "logical_parent_job_id" in job.meta:
-            info["logical_parent_job_id"] = int(job.meta["logical_parent_job_id"])
+        info = self._task_info(job, stage)
         self._enqueue_task(
             Task(
                 job=job,
@@ -1602,9 +1932,7 @@ class HCUGraphSim:
     def _enqueue_qec_stage(self, job: JobSpec, stage: Stage, pipeline_idx: Optional[int]) -> None:
         dev, dur = self._stage_device_and_duration(job, stage)
         mem_gb, qubits = self._task_requirements(job, stage, dev)
-        info: Dict[str, Any] = {}
-        if "logical_parent_job_id" in job.meta:
-            info["logical_parent_job_id"] = int(job.meta["logical_parent_job_id"])
+        info = self._task_info(job, stage)
         self._enqueue_task(
             Task(
                 job=job,
@@ -1622,9 +1950,7 @@ class HCUGraphSim:
     def _enqueue_compilation_stage(self, job: JobSpec, stage: Stage, pipeline_idx: Optional[int]) -> None:
         dev, dur = self._stage_device_and_duration(job, stage)
         mem_gb, qubits = self._task_requirements(job, stage, dev)
-        info: Dict[str, Any] = {}
-        if "logical_parent_job_id" in job.meta:
-            info["logical_parent_job_id"] = int(job.meta["logical_parent_job_id"])
+        info = self._task_info(job, stage)
         self._enqueue_task(
             Task(
                 job=job,
@@ -1642,9 +1968,7 @@ class HCUGraphSim:
     def _enqueue_cutting_stage(self, job: JobSpec, stage: Stage, pipeline_idx: Optional[int]) -> None:
         dev, dur = self._stage_device_and_duration(job, stage)
         mem_gb, qubits = self._task_requirements(job, stage, dev)
-        info: Dict[str, Any] = {}
-        if "logical_parent_job_id" in job.meta:
-            info["logical_parent_job_id"] = int(job.meta["logical_parent_job_id"])
+        info = self._task_info(job, stage)
         self._enqueue_task(
             Task(
                 job=job,
@@ -1662,9 +1986,7 @@ class HCUGraphSim:
     def _enqueue_qem_stage(self, job: JobSpec, stage: Stage, pipeline_idx: Optional[int]) -> None:
         dev, dur = self._stage_device_and_duration(job, stage)
         mem_gb, qubits = self._task_requirements(job, stage, dev)
-        info: Dict[str, Any] = {}
-        if "logical_parent_job_id" in job.meta:
-            info["logical_parent_job_id"] = int(job.meta["logical_parent_job_id"])
+        info = self._task_info(job, stage)
         self._enqueue_task(
             Task(
                 job=job,
@@ -1774,7 +2096,7 @@ class HCUGraphSim:
         pre_stage = self._predict_first_pre_dqc_stage(job)
         if pre_stage is None:
             return 0.0
-        dev, dur = self._stage_device_and_duration(job, pre_stage)
+        dev, dur = self._stage_device_and_duration(job, pre_stage, record_grounding_trace=False)
         backlog = self._resource_workload_s(self.resources[dev]) if dev in self.resources else 0.0
         return backlog + max(0.0, float(dur))
 
@@ -1783,8 +2105,8 @@ class HCUGraphSim:
         dqc_node = self._get_qpu_node(job, "DQC")
         ctrl_backlog = self._resource_workload_s(self.resources[dqc_ctrl]) if dqc_ctrl in self.resources else 0.0
         dqc_backlog = self._resource_workload_s(self.resources[dqc_node]) if dqc_node in self.resources else 0.0
-        _, send_dqc = self._stage_device_and_duration(job, "SEND_DQC")
-        _, ctrl_stage = self._stage_device_and_duration(job, "DQC_CTRL_STAGE")
+        _, send_dqc = self._stage_device_and_duration(job, "SEND_DQC", record_grounding_trace=False)
+        _, ctrl_stage = self._stage_device_and_duration(job, "DQC_CTRL_STAGE", record_grounding_trace=False)
         return max(0.0, self._predict_pre_dqc_delay_s(job) + send_dqc + ctrl_backlog + ctrl_stage + dqc_backlog)
 
     def _predict_qa_extra_finish_s(self, job: JobSpec, extra_reads: int) -> float:
@@ -2678,7 +3000,7 @@ class HCUGraphSim:
         stages: Dict[str, Dict[str, float | str]] = {}
         total = 0.0
         for stage in pipeline:
-            dev, dur = self._stage_device_and_duration(job, stage)
+            dev, dur = self._stage_device_and_duration(job, stage, record_grounding_trace=False)
             stages[stage] = {"device": dev, "time_s": dur}
             total += dur
         return {

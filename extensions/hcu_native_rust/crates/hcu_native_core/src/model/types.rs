@@ -216,6 +216,10 @@ pub struct NativeQECConfig {
     pub decode_batch_syndromes: i64,
     #[serde(default = "default_qec_decode_scale")]
     pub decode_scale: f64,
+    #[serde(default = "default_qec_transfer_scale")]
+    pub transfer_scale: f64,
+    #[serde(default = "default_qec_controller_scale")]
+    pub controller_scale: f64,
     #[serde(default)]
     pub neural_model_load_s: f64,
     #[serde(default = "default_qec_decode_reference_syndromes")]
@@ -236,6 +240,34 @@ pub struct NativeQECConfig {
     pub decode_device: String,
     #[serde(default)]
     pub compute_mode: String,
+    #[serde(default)]
+    pub machine_provider: String,
+    #[serde(default)]
+    pub allocation_profile: String,
+    #[serde(default)]
+    pub decoder_provider: String,
+    #[serde(default)]
+    pub decoder_backend: String,
+    #[serde(default)]
+    pub calibration_version: String,
+    #[serde(default = "default_qec_physical_error")]
+    pub physical_error: f64,
+    #[serde(default)]
+    pub calibrated_decode_intercept_s: f64,
+    #[serde(default)]
+    pub calibrated_decode_distance_exp: f64,
+    #[serde(default)]
+    pub calibrated_decode_rounds_exp: f64,
+    #[serde(default)]
+    pub calibrated_decode_batch_exp: f64,
+    #[serde(default)]
+    pub calibrated_decode_physical_error_exp: f64,
+    #[serde(default)]
+    pub calibrated_decode_unit_kind: String,
+    #[serde(default)]
+    pub calibrated_decode_source: String,
+    #[serde(default)]
+    pub calibrated_add_neural_model_load: bool,
     #[serde(default)]
     pub code_family: String,
     #[serde(default)]
@@ -602,6 +634,18 @@ fn default_qec_decode_batch_syndromes() -> i64 {
 
 fn default_qec_decode_scale() -> f64 {
     1.0
+}
+
+fn default_qec_transfer_scale() -> f64 {
+    1.0
+}
+
+fn default_qec_controller_scale() -> f64 {
+    1.0
+}
+
+fn default_qec_physical_error() -> f64 {
+    0.001
 }
 
 fn default_qec_decode_reference_syndromes() -> i64 {

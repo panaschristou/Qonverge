@@ -86,8 +86,17 @@ def resolve_stage_device_and_duration(
     track_payload: Optional[Callable[[JobSpec, str, int], None]] = None,
     prepare_dqc_exec: Optional[Callable[[JobSpec, float], Optional[float]]] = None,
     prepare_qec_round_exec: Optional[Callable[[JobSpec, float], Optional[float]]] = None,
+    adjust_link_time: Optional[
+        Callable[[JobSpec, Stage, Device, Device, int, float], float]
+    ] = None,
 ) -> Tuple[Device, float]:
     link_mode = control_runtime.control_link_mode()
+
+    def transfer_time(stage_label: Stage, src: Device, dst: Device, payload: int) -> float:
+        base_s = edge_time_s(src, dst, payload)
+        if adjust_link_time is None:
+            return base_s
+        return adjust_link_time(job, stage_label, src, dst, payload, base_s)
 
     if stage in ("PRE", "MID", "TRANSFORM", "POST"):
         chosen = choose_classical(job, stage)
@@ -107,7 +116,7 @@ def resolve_stage_device_and_duration(
         host = pick_host_node("CPU")
         if track_payload is not None:
             track_payload(job, "SEND_QA", job.qa_in_bytes)
-        return host, edge_time_s(host, qa_ctrl, job.qa_in_bytes)
+        return host, transfer_time("SEND_QA", host, qa_ctrl, job.qa_in_bytes)
     if stage == "QA_CTRL_PROGRAM":
         qa_ctrl = get_ctrl_node(job, "QA_CTRL")
         return qa_ctrl, control_runtime.qa_ctrl_program_time_s(qa_model)
@@ -128,7 +137,7 @@ def resolve_stage_device_and_duration(
         qa_out_bytes = control_runtime.qa_result_bytes(job.qa_out_bytes)
         if track_payload is not None:
             track_payload(job, "RECV_QA", qa_out_bytes)
-        return host, edge_time_s(qa_ctrl, host, qa_out_bytes)
+        return host, transfer_time("RECV_QA", qa_ctrl, host, qa_out_bytes)
 
     if stage == "SEND_DQC":
         dqc_ctrl = get_ctrl_node(job, "DQC_CTRL")
@@ -137,12 +146,12 @@ def resolve_stage_device_and_duration(
             track_payload(job, "SEND_DQC", job.dqc_in_bytes)
         if link_mode == "ctrl_fast":
             qa_ctrl = get_ctrl_node(job, "QA_CTRL")
-            return qa_ctrl, edge_time_s(qa_ctrl, dqc_ctrl, job.dqc_in_bytes)
+            return qa_ctrl, transfer_time("SEND_DQC", qa_ctrl, dqc_ctrl, job.dqc_in_bytes)
         if link_mode in ("qpu_direct", "full_bypass"):
             qa_node = get_qpu_node(job, "QA")
             dqc_node = get_qpu_node(job, "DQC")
-            return qa_node, edge_time_s(qa_node, dqc_node, job.dqc_in_bytes)
-        return host, edge_time_s(host, dqc_ctrl, job.dqc_in_bytes)
+            return qa_node, transfer_time("SEND_DQC", qa_node, dqc_node, job.dqc_in_bytes)
+        return host, transfer_time("SEND_DQC", host, dqc_ctrl, job.dqc_in_bytes)
     if stage == "DQC_CTRL_STAGE":
         dqc_ctrl = get_ctrl_node(job, "DQC_CTRL")
         if link_mode == "full_bypass":
@@ -185,7 +194,7 @@ def resolve_stage_device_and_duration(
             track_payload(job, "RECV_DQC", dqc_out_bytes)
         if link_mode == "full_bypass":
             return host, 0.0
-        return host, edge_time_s(dqc_ctrl, host, dqc_out_bytes)
+        return host, transfer_time("RECV_DQC", dqc_ctrl, host, dqc_out_bytes)
 
     if stage == "COMPILATION_ANALYZE":
         compile_device = "CPU" if compilation_cfg is None else str(getattr(compilation_cfg, "compile_device", "CPU"))
@@ -202,7 +211,7 @@ def resolve_stage_device_and_duration(
         payload = compilation_payload_bytes(job, compilation_cfg, stage)
         if track_payload is not None:
             track_payload(job, stage, payload)
-        return host, edge_time_s(host, dqc_ctrl, payload)
+        return host, transfer_time(stage, host, dqc_ctrl, payload)
 
     if stage == "CUT_SELECT":
         optimizer_device = "CPU" if cutting_cfg is None else str(getattr(cutting_cfg, "optimizer_device", "CPU"))
@@ -215,7 +224,7 @@ def resolve_stage_device_and_duration(
         payload = cutting_payload_bytes(job, cutting_cfg, stage)
         if track_payload is not None:
             track_payload(job, stage, payload)
-        return host, edge_time_s(host, dqc_ctrl, payload)
+        return host, transfer_time(stage, host, dqc_ctrl, payload)
     if stage == "CUT_PREPARE":
         dqc_ctrl = get_ctrl_node(job, "DQC_CTRL")
         return dqc_ctrl, cutting_stage_time_s(job, cutting_cfg, stage)
@@ -228,7 +237,7 @@ def resolve_stage_device_and_duration(
         payload = cutting_payload_bytes(job, cutting_cfg, stage)
         if track_payload is not None:
             track_payload(job, stage, payload)
-        return host, edge_time_s(dqc_ctrl, host, payload)
+        return host, transfer_time(stage, dqc_ctrl, host, payload)
     if stage == "CUT_RECONSTRUCT":
         reconstruction_device = "CPU" if cutting_cfg is None else str(
             getattr(cutting_cfg, "reconstruction_device", "CPU")
@@ -247,7 +256,7 @@ def resolve_stage_device_and_duration(
         payload = qem_payload_bytes(job, qem_cfg, stage)
         if track_payload is not None:
             track_payload(job, stage, payload)
-        return host, edge_time_s(host, dqc_ctrl, payload)
+        return host, transfer_time(stage, host, dqc_ctrl, payload)
     if stage == "QEM_APPLY":
         apply_device = "CPU" if qem_cfg is None else str(getattr(qem_cfg, "apply_device", "CPU"))
         host = pick_host_node(apply_device)
@@ -261,7 +270,8 @@ def resolve_stage_device_and_duration(
 
     if stage == "QEC_READOUT":
         dqc_ctrl = get_ctrl_node(job, "DQC_CTRL")
-        return dqc_ctrl, control_runtime.qec_ctrl_readout_time_s(qec_cfg)
+        scale = 1.0 if qec_cfg is None else max(0.0, float(getattr(qec_cfg, "controller_scale", 1.0)))
+        return dqc_ctrl, control_runtime.qec_ctrl_readout_time_s(qec_cfg) * scale
     if stage == "QEC_SYNDROME_TX":
         dqc_ctrl = get_ctrl_node(job, "DQC_CTRL")
         syn_bytes = 0 if qec_cfg is None else qec_syndrome_bytes(job, qec_cfg)
@@ -270,7 +280,8 @@ def resolve_stage_device_and_duration(
         if decode_base == "DQC_CTRL":
             return dqc_ctrl, 0.0
         host = pick_host_node(decode_device)
-        return host, edge_time_s(dqc_ctrl, host, syn_bytes)
+        scale = 1.0 if qec_cfg is None else max(0.0, float(getattr(qec_cfg, "transfer_scale", 1.0)))
+        return host, transfer_time("QEC_SYNDROME_TX", dqc_ctrl, host, syn_bytes) * scale
     if stage == "QEC_DECODE":
         decode_s = qec_decode_time_s(job, qec_cfg, control_runtime.qec_decode_time_s(qec_cfg))
         if decode_base == "DQC_CTRL":
@@ -286,10 +297,12 @@ def resolve_stage_device_and_duration(
         if decode_base == "DQC_CTRL":
             return dqc_ctrl, 0.0
         host = pick_host_node(decode_device)
-        return host, edge_time_s(host, dqc_ctrl, fb_bytes)
+        scale = 1.0 if qec_cfg is None else max(0.0, float(getattr(qec_cfg, "transfer_scale", 1.0)))
+        return host, transfer_time("QEC_FEEDBACK_TX", host, dqc_ctrl, fb_bytes) * scale
     if stage == "QEC_CTRL_APPLY":
         dqc_ctrl = get_ctrl_node(job, "DQC_CTRL")
-        return dqc_ctrl, control_runtime.qec_ctrl_apply_time_s(qec_cfg)
+        scale = 1.0 if qec_cfg is None else max(0.0, float(getattr(qec_cfg, "controller_scale", 1.0)))
+        return dqc_ctrl, control_runtime.qec_ctrl_apply_time_s(qec_cfg) * scale
 
     raise ValueError(f"Unknown stage: {stage}")
 

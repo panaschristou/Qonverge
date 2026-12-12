@@ -38,6 +38,7 @@ from hybridqc.subroutines.circuit_cutting import (
     stage_time_s as cutting_stage_time_s,
 )
 from hybridqc.simulator.policies.batching import PolicyBase
+from hybridqc.simulator.grounding import GroundingContext
 from hybridqc.hcu.runtime_profiles import (
     ClassicalRuntimeModel,
     ControlRuntimeModel,
@@ -48,6 +49,8 @@ from hybridqc.hcu.runtime_profiles import (
 from hybridqc.simulator.engine.planning import DQCPlanCaps, order_dqc_batches, plan_dqc_batches_ffd
 from hybridqc.subroutines.qec import (
     QECConfig,
+    qec_calibrated_decode_estimate,
+    qec_calibrated_model,
     qec_uses_full_stage,
 )
 from hybridqc.subroutines.qem import (
@@ -527,6 +530,21 @@ def build_native_config(
             "qec_decode_s": control_runtime.qec_decode_s,
             "qec_ctrl_apply_s": control_runtime.qec_ctrl_apply_s,
         }
+    grounding = GroundingContext.from_config(sim_cfg)
+    if grounding.enabled and "grounding" not in meta:
+        meta["grounding"] = {
+            "enabled": True,
+            "seed": int(grounding.seed),
+            "dense_manifest_rows": 0,
+            "link_profiles": grounding.link_profiles,
+            "machine_profiles": grounding.machine_profiles,
+            "fault_profiles": grounding.fault_profiles,
+            "link_profile_by_stage": grounding.link_profile_by_stage,
+            "machine_profile_by_stage": grounding.machine_profile_by_stage,
+            "machine_profile_by_resource": grounding.machine_profile_by_resource,
+            "fault_profile_by_stage": grounding.fault_profile_by_stage,
+            "fault_profile_by_resource": grounding.fault_profile_by_resource,
+        }
 
     return NativeConfig(
         schema_version=DEFAULT_SCHEMA_VERSION,
@@ -634,6 +652,13 @@ def normalize_cutting_config(cfg: Optional[CircuitCuttingConfig]) -> NativeCircu
 def normalize_qec_config(cfg: Optional[QECConfig]) -> NativeQECConfig:
     if cfg is None:
         return NativeQECConfig()
+    calibration = qec_calibrated_model(cfg)
+    calibration_meta: dict[str, Any] = {}
+    if calibration is not None:
+        calibration_job = JobSpec(job_id=-1, dqc_logical_qubits=max(1, int(cfg.code_distance)))
+        estimate = qec_calibrated_decode_estimate(calibration_job, cfg, track_state=True)
+        if estimate is not None:
+            calibration_meta = dict(calibration_job.meta)
     return NativeQECConfig(
         enabled=bool(cfg.enabled),
         model=str(cfg.model),
@@ -651,6 +676,8 @@ def normalize_qec_config(cfg: Optional[QECConfig]) -> NativeQECConfig:
         backlog_limit=int(cfg.backlog_limit),
         decode_batch_syndromes=int(cfg.decode_batch_syndromes),
         decode_scale=float(cfg.decode_scale),
+        transfer_scale=float(cfg.transfer_scale),
+        controller_scale=float(cfg.controller_scale),
         neural_model_load_s=float(cfg.neural_model_load_s),
         decode_reference_syndromes=int(cfg.decode_reference_syndromes),
         decode_reference_distance=int(cfg.decode_reference_distance),
@@ -661,6 +688,29 @@ def normalize_qec_config(cfg: Optional[QECConfig]) -> NativeQECConfig:
         decoder=str(cfg.decoder),
         decode_device=str(cfg.decode_device),
         compute_mode=str(cfg.compute_mode),
+        machine_provider=str(calibration_meta.get("qec_machine_provider", cfg.machine_provider)),
+        allocation_profile=str(calibration_meta.get("qec_allocation_profile", cfg.allocation_profile)),
+        decoder_provider=str(calibration_meta.get("qec_decoder_provider", cfg.decoder_provider)),
+        decoder_backend=str(calibration_meta.get("qec_decoder_backend", cfg.decoder_backend)),
+        calibration_version=str(
+            calibration_meta.get(
+                "qec_calibration_version",
+                calibration.calibration_version if calibration is not None else cfg.calibration_version,
+            )
+        ),
+        physical_error=float(cfg.physical_error),
+        calibrated_decode_intercept_s=float(calibration.intercept_s) if calibration is not None else 0.0,
+        calibrated_decode_distance_exp=float(calibration.distance_exp) if calibration is not None else 0.0,
+        calibrated_decode_rounds_exp=float(calibration.rounds_exp) if calibration is not None else 0.0,
+        calibrated_decode_batch_exp=float(calibration.batch_exp) if calibration is not None else 0.0,
+        calibrated_decode_physical_error_exp=float(calibration.physical_error_exp)
+        if calibration is not None
+        else 0.0,
+        calibrated_decode_unit_kind=str(calibration.unit_kind) if calibration is not None else "",
+        calibrated_decode_source=str(calibration.source) if calibration is not None else "",
+        calibrated_add_neural_model_load=bool(calibration.add_neural_model_load)
+        if calibration is not None
+        else False,
         code_family=str(cfg.code_family),
         code_distance=int(cfg.code_distance),
         syndrome_bits_per_check=float(cfg.syndrome_bits_per_check),

@@ -71,6 +71,16 @@ class SimConfig:
     dqc_allocation_mode: str = "monolithic_cohort"
     dqc_partition_count: int = 1
     dqc_partition_qubits: int = 0
+    grounding_enabled: bool = False
+    grounding_seed: Optional[int] = None
+    grounding_link_profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    grounding_machine_profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    grounding_fault_profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    grounding_link_profile_by_stage: Dict[str, str] = field(default_factory=dict)
+    grounding_machine_profile_by_stage: Dict[str, str] = field(default_factory=dict)
+    grounding_machine_profile_by_resource: Dict[str, str] = field(default_factory=dict)
+    grounding_fault_profile_by_stage: Dict[str, str] = field(default_factory=dict)
+    grounding_fault_profile_by_resource: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

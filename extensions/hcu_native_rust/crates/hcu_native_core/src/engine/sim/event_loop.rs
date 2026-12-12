@@ -164,7 +164,8 @@ impl Engine {
             .iter()
             .map(|(job_id, end_s)| (job_id.to_string(), Self::canonical_summary_time_s(*end_s)))
             .collect();
-        let total_time_s = job_end_s.values().copied().fold(0.0_f64, f64::max);
+        let raw_total_time_s = job_end_s.values().copied().fold(0.0_f64, f64::max);
+        let mut total_time_s = raw_total_time_s;
         self.qec_debug_counters.insert(
             "qec_start_key_count".to_string(),
             self.qec_start_s.len() as u64,
@@ -184,11 +185,6 @@ impl Engine {
             .map(|(key, value)| (key.clone(), Self::canonical_summary_time_s(*value)))
             .collect();
         let jobs_completed = self.logical_completed_jobs.len();
-        let throughput = if total_time_s > 0.0 {
-            jobs_completed as f64 / total_time_s
-        } else {
-            0.0
-        };
         let mut makespans: Vec<f64> = self
             .job_end_s
             .iter()
@@ -230,17 +226,34 @@ impl Engine {
             *avg_q_by_base.entry(base).or_insert(0.0) +=
                 self.queue_area.get(&node.id).copied().unwrap_or(0.0);
         }
+        let mut qec_fluid_conservation_floor_s = 0.0_f64;
+        if self.qec_uses_stage_queue_fluid() {
+            if let Some(busy) = util_num_by_base.get("QEC_DEDICATED").copied() {
+                let cap = capacity_by_base
+                    .get("QEC_DEDICATED")
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(1.0);
+                qec_fluid_conservation_floor_s = (busy / cap).max(0.0);
+                total_time_s = total_time_s.max(qec_fluid_conservation_floor_s);
+            }
+        }
+        let throughput = if total_time_s > 0.0 {
+            jobs_completed as f64 / total_time_s
+        } else {
+            0.0
+        };
         let mut busy_by_base: HashMap<String, f64> = HashMap::new();
         let mut util_cap_by_base: HashMap<String, f64> = HashMap::new();
-        for (base, busy) in util_num_by_base {
-            let cap = capacity_by_base.get(&base).copied().unwrap_or(0.0);
+        for (base, busy) in &util_num_by_base {
+            let cap = capacity_by_base.get(base).copied().unwrap_or(0.0);
             let util = if total_time_s > 0.0 && cap > 0.0 {
-                busy / (total_time_s * cap)
+                *busy / (total_time_s * cap)
             } else {
                 0.0
             };
-            busy_by_base.insert(base.clone(), busy);
-            util_cap_by_base.insert(base, util);
+            busy_by_base.insert(base.clone(), *busy);
+            util_cap_by_base.insert(base.clone(), util);
         }
         let mut util_by_base: HashMap<String, f64> = HashMap::new();
         if total_time_s > 0.0 {
@@ -406,9 +419,28 @@ impl Engine {
             ),
         ];
         let qec_model = self.config.runtime.qec.model.trim().to_ascii_lowercase();
-        if matches!(qec_model.as_str(), "fluid_dynamic" | "fluid_precomputed") {
+        if matches!(
+            qec_model.as_str(),
+            "fluid_dynamic"
+                | "fluid_precomputed"
+                | "fluid_stage_queue"
+                | "fluid_chunked_stage_queue"
+                | "fluid_chunked_stage_queue_poplog"
+                | "fluid_chunked_stage_queue_tail"
+                | "fluid_chunked_stage_queue_poplog_tail"
+                | "fluid_chunked_stage_queue_lightcap"
+                | "fluid_shared_resource_slack"
+                | "fluid_auto_stage_queue"
+        ) {
             notes.push("experimental_qec_fluid_model_non_claim".to_string());
             self.inc_qec_debug_counter("experimental_qec_fluid_model_non_claim");
+        }
+        if qec_fluid_conservation_floor_s > raw_total_time_s {
+            notes.push("qec_fluid_resource_conservation_floor".to_string());
+            self.qec_debug_counters.insert(
+                "qec_fluid_conservation_floor_ticks".to_string(),
+                (qec_fluid_conservation_floor_s * 1.0e12).round().max(0.0) as u64,
+            );
         }
         if matches!(
             qec_model.as_str(),
