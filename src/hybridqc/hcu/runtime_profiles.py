@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar, Optional, Tuple
 
 
@@ -189,12 +189,92 @@ class ControlRuntimeModel:
         return float(getattr(qec_cfg, "ctrl_apply_s", 0.0))
 
 
+@dataclass(frozen=True)
+class DWaveEmbeddingTimingModel:
+    """Embedding-aware D-Wave sampling-time correction.
+
+    Coefficients are in microseconds and are intended to model hardware QPU
+    sampling time after an embedding is known. The default simulator path can
+    still use the scalar readout/delay model by leaving this unset.
+    """
+
+    intercept_us: float = 0.0
+    anneal_multiplier: float = 1.0
+    per_read_base_us: float = 0.0
+    per_read_per_1000_physical_qubits_us: float = 0.0
+    per_read_per_chain_mean_us: float = 0.0
+
+    def sampling_time_s(
+        self,
+        *,
+        shots: int,
+        anneal_us: float,
+        physical_qubits_used: int = 0,
+        chain_length_mean: float = 0.0,
+    ) -> float:
+        reads = max(0, int(shots))
+        sampling_us = (
+            self.intercept_us
+            + self.anneal_multiplier * reads * anneal_us
+            + self.per_read_base_us * reads
+            + self.per_read_per_1000_physical_qubits_us * reads * max(0, physical_qubits_used) / 1000.0
+            + self.per_read_per_chain_mean_us * reads * max(0.0, chain_length_mean)
+        )
+        return max(0.0, sampling_us) * 1e-6
+
+
+@dataclass(frozen=True)
+class EmbeddingFeasibilityRule:
+    """Opt-in feasibility rule for D-Wave-style embedding checks.
+
+    The simulator remains permissive unless callers pass ``enforce=True`` to
+    :meth:`DWaveQAModel.can_embed`.
+    """
+
+    max_variables: Optional[int] = None
+    max_quadratic_terms: Optional[int] = None
+    max_average_degree: Optional[float] = None
+
+    def predicts_embedded(self, *, variables: int, quadratic_terms: int) -> bool:
+        vars_ = max(0, int(variables))
+        terms = max(0, int(quadratic_terms))
+        if self.max_variables is not None and vars_ > self.max_variables:
+            return False
+        if self.max_quadratic_terms is not None and terms > self.max_quadratic_terms:
+            return False
+        if self.max_average_degree is not None:
+            avg_degree = (2.0 * terms / vars_) if vars_ > 0 else 0.0
+            if avg_degree > self.max_average_degree:
+                return False
+        return True
+
+
 @dataclass
 class DWaveQAModel:
+    provider: str = "dwave"
+    target: str = "generic_dwave"
+    topology_type: str = "generic"
+    num_qubits: int = 0
     program_us: float = 17_700.0
     anneal_us: float = 20.0
     readout_us: float = 50.0
     delay_us: float = 20.6
+    embedding_timing: Optional[DWaveEmbeddingTimingModel] = None
+    embedding_feasibility: Optional[EmbeddingFeasibilityRule] = None
+    hardware_parameters: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def generic(cls) -> "DWaveQAModel":
+        return cls(
+            target="generic_dwave",
+            topology_type="generic",
+            num_qubits=0,
+            hardware_parameters={
+                "source": "generic_dwave",
+                "program_us_source": "Generic D-Wave documentation baseline",
+                "anneal_range_us": [0.5, 2000.0],
+            },
+        )
 
     def program_time_s(self) -> float:
         return self.program_us * 1e-6
@@ -202,14 +282,75 @@ class DWaveQAModel:
     def per_sample_us(self) -> float:
         return self.anneal_us + self.readout_us + self.delay_us
 
-    def exec_time_s(self, shots: int) -> float:
-        return shots * (self.anneal_us + self.delay_us) * 1e-6
+    def sampling_time_s(
+        self,
+        shots: int,
+        *,
+        physical_qubits_used: int = 0,
+        chain_length_mean: float = 0.0,
+    ) -> float:
+        if self.embedding_timing is None:
+            return shots * self.per_sample_us() * 1e-6
+        return self.embedding_timing.sampling_time_s(
+            shots=shots,
+            anneal_us=self.anneal_us,
+            physical_qubits_used=physical_qubits_used,
+            chain_length_mean=chain_length_mean,
+        )
+
+    def exec_time_s(
+        self,
+        shots: int,
+        *,
+        physical_qubits_used: int = 0,
+        chain_length_mean: float = 0.0,
+    ) -> float:
+        if self.embedding_timing is None:
+            return shots * (self.anneal_us + self.delay_us) * 1e-6
+        return max(
+            0.0,
+            self.sampling_time_s(
+                shots,
+                physical_qubits_used=physical_qubits_used,
+                chain_length_mean=chain_length_mean,
+            )
+            - self.readout_time_s(shots),
+        )
 
     def readout_time_s(self, shots: int) -> float:
         return shots * self.readout_us * 1e-6
 
     def job_time_s(self, shots: int) -> float:
         return (self.program_us + shots * self.per_sample_us()) * 1e-6
+
+    def qpu_access_time_s(
+        self,
+        *,
+        shots: int,
+        physical_qubits_used: int = 0,
+        chain_length_mean: float = 0.0,
+    ) -> float:
+        if self.embedding_timing is None:
+            return self.job_time_s(shots)
+        return self.program_time_s() + self.sampling_time_s(
+            shots=shots,
+            physical_qubits_used=physical_qubits_used,
+            chain_length_mean=chain_length_mean,
+        )
+
+    def can_embed(
+        self,
+        *,
+        variables: int,
+        quadratic_terms: int,
+        enforce: bool = False,
+    ) -> bool:
+        if not enforce or self.embedding_feasibility is None:
+            return True
+        return self.embedding_feasibility.predicts_embedded(
+            variables=variables,
+            quadratic_terms=quadratic_terms,
+        )
 
 
 @dataclass
@@ -260,6 +401,9 @@ class DQCSubroutineModel:
 
 @dataclass
 class IBMDQCModel:
+    provider: str = "ibm"
+    backend_name: str = "generic_ibm"
+    num_qubits: int = 0
     subjob_overhead_s: float = 2
     rep_delay_us: float = 250.0
     circuit_len_us: float = 80.0
@@ -268,6 +412,18 @@ class IBMDQCModel:
     gate_time_1q_ns: float = 100.0
     gate_time_2q_ns: float = 100.0
     subroutines: Optional[DQCSubroutineModel] = None
+    hardware_parameters: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def generic_ibm(cls) -> "IBMDQCModel":
+        return cls(
+            backend_name="generic_ibm",
+            hardware_parameters={
+                "source": "generic_ibm",
+                "subjob_overhead_s_source": "Generic IBM Runtime baseline",
+                "rep_delay_us_source": "IBM documentation baseline",
+            },
+        )
 
     def job_time_s(
         self,
@@ -329,6 +485,49 @@ class IBMDQCModel:
 
 
 @dataclass
+class IBMCloudRuntimeModel:
+    """Provider/accounting model for IBM Runtime batch quantum seconds."""
+
+    provider: str = "ibm"
+    backend_name: str = "generic_ibm"
+    intercept_s: float = 0.0
+    per_circuit_s: float = 0.0
+    per_1000_shots_s: float = 0.0
+    per_sum_depth_shots_over_1e6_s: float = 0.0
+    per_sum_qubit_depth_shots_over_1e8_s: float = 0.0
+    hardware_parameters: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def generic(cls) -> "IBMCloudRuntimeModel":
+        return cls(
+            hardware_parameters={
+                "source": "generic_ibm_cloud_runtime",
+                "fit_unit": "runtime_batch_quantum_seconds",
+            }
+        )
+
+    def quantum_seconds(
+        self,
+        *,
+        n_circuits: int,
+        shots: int,
+        sum_depth: float,
+        sum_qubit_depth: float,
+    ) -> float:
+        estimate = (
+            self.intercept_s
+            + self.per_circuit_s * max(0, int(n_circuits))
+            + self.per_1000_shots_s * max(0, int(shots)) / 1000.0
+            + self.per_sum_depth_shots_over_1e6_s * max(0.0, float(sum_depth)) * max(0, int(shots)) / 1e6
+            + self.per_sum_qubit_depth_shots_over_1e8_s
+            * max(0.0, float(sum_qubit_depth))
+            * max(0, int(shots))
+            / 1e8
+        )
+        return max(0.0, estimate)
+
+
+@dataclass
 class ClassicalRuntimeModel:
     cpu_ops_per_s: float = 1.0e13
     gpu_ops_per_s: float = 6.7e13
@@ -384,9 +583,12 @@ class StageRuntimeModel:
 
 __all__ = [
     "ControlRuntimeModel",
+    "DWaveEmbeddingTimingModel",
+    "EmbeddingFeasibilityRule",
     "DWaveQAModel",
     "DQCSubroutineModel",
     "IBMDQCModel",
+    "IBMCloudRuntimeModel",
     "ClassicalRuntimeModel",
     "StageRuntimeModel",
 

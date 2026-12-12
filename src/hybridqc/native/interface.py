@@ -152,15 +152,26 @@ class NativeQECConfig:
     enabled: bool = False
     model: str = "full_stage"
     mode: str = "blocking"
+    # auto is accepted as explicit for older configs.
     full_stage_executor: str = "explicit"
     rounds: int = 0
     cycle_s: float = 0.0
+    # stage, pub, shot, pub_group. Legacy aliases: circuit -> pub, batch -> pub_group.
+    interval_scope: str = "stage"
+    interval_batch_executions: int = 1
     ctrl_readout_s: float = 0.0
     decode_s: float = 0.0
     ctrl_apply_s: float = 0.0
     syndrome_bytes: int = 0
     feedback_bytes: int = 0
     backlog_limit: int = 2
+    decode_batch_syndromes: int = 1
+    decode_scale: float = 1.0
+    neural_model_load_s: float = 0.0
+    decode_reference_syndromes: int = 256
+    decode_reference_distance: int = 5
+    bp_iterations: int = 20
+    neural_model_params_m: float = 5.0
     fluid_reference_active_dqc: int = 1
     fluid_max_rho: float = 0.95
     decoder: str = "mwpm"
@@ -168,6 +179,13 @@ class NativeQECConfig:
     compute_mode: str = "shared"
     code_family: str = "surface_rotated"
     code_distance: int = 5
+    syndrome_bits_per_check: float = 1.0
+    feedback_bits_per_data_qubit: float = 1.0
+    code_rate: float = 0.0
+    hgp_n1: int = 0
+    hgp_k1: int = 0
+    hgp_n2: int = 0
+    hgp_k2: int = 0
     window_rounds: int = 0
     overlap_rounds: int = 0
     commit_delay_rounds: int = 0
@@ -185,6 +203,9 @@ class NativeQECConfig:
     ancilla_qubits: int = 0
     loss_detection_rate: float = 0.0
     erasure_conversion_gain: float = 0.0
+    code_instances: int = 0
+    code_data_qubits: int = 0
+    code_checks: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -338,6 +359,9 @@ class NativeSummary:
     total_time_s: float
     throughput_jobs_per_s: float
     policy: str
+    job_end_s: Dict[str, float] = field(default_factory=dict)
+    qec_start_s: Dict[str, float] = field(default_factory=dict)
+    qec_final_apply_s: Dict[str, float] = field(default_factory=dict)
     makespan_mean_s: float = 0.0
     makespan_p50_s: float = 0.0
     makespan_p95_s: float = 0.0
@@ -365,6 +389,9 @@ class NativeSummary:
     qec_fluid_active_dqc_peak: int = 0
     subroutine_memory_peak_gb: Dict[str, float] = field(default_factory=dict)
     subroutine_buffer_peak_bytes: Dict[str, int] = field(default_factory=dict)
+    qec_debug_counters: Dict[str, int] = field(default_factory=dict)
+    reservation_trace_metadata: Dict[str, Any] = field(default_factory=dict)
+    reservation_trace: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -372,6 +399,9 @@ class NativeSummary:
             "schema_version": self.schema_version,
             "jobs_submitted": self.jobs_submitted,
             "jobs_completed": self.jobs_completed,
+            "job_end_s": dict(self.job_end_s),
+            "qec_start_s": dict(self.qec_start_s),
+            "qec_final_apply_s": dict(self.qec_final_apply_s),
             "total_time_s": self.total_time_s,
             "throughput_jobs_per_s": self.throughput_jobs_per_s,
             "policy": self.policy,
@@ -402,6 +432,9 @@ class NativeSummary:
             "qec_fluid_active_dqc_peak": self.qec_fluid_active_dqc_peak,
             "subroutine_memory_peak_gb": dict(self.subroutine_memory_peak_gb),
             "subroutine_buffer_peak_bytes": dict(self.subroutine_buffer_peak_bytes),
+            "qec_debug_counters": dict(self.qec_debug_counters),
+            "reservation_trace_metadata": dict(self.reservation_trace_metadata),
+            "reservation_trace": [dict(row) for row in self.reservation_trace],
         }
 
     @classmethod
@@ -411,6 +444,9 @@ class NativeSummary:
             schema_version=int(data.get("schema_version", 1)),
             jobs_submitted=int(data.get("jobs_submitted", 0)),
             jobs_completed=int(data.get("jobs_completed", 0)),
+            job_end_s={str(k): float(v) for k, v in dict(data.get("job_end_s", {})).items()},
+            qec_start_s={str(k): float(v) for k, v in dict(data.get("qec_start_s", {})).items()},
+            qec_final_apply_s={str(k): float(v) for k, v in dict(data.get("qec_final_apply_s", {})).items()},
             total_time_s=float(data.get("total_time_s", 0.0)),
             throughput_jobs_per_s=float(data.get("throughput_jobs_per_s", 0.0)),
             policy=str(data.get("policy", "")),
@@ -441,6 +477,14 @@ class NativeSummary:
             qec_fluid_active_dqc_peak=int(data.get("qec_fluid_active_dqc_peak", 0)),
             subroutine_memory_peak_gb={str(k): float(v) for k, v in dict(data.get("subroutine_memory_peak_gb", {})).items()},
             subroutine_buffer_peak_bytes={str(k): int(v) for k, v in dict(data.get("subroutine_buffer_peak_bytes", {})).items()},
+            qec_debug_counters={str(k): int(v) for k, v in dict(data.get("qec_debug_counters", {})).items()},
+            reservation_trace_metadata={
+                str(k): v for k, v in dict(data.get("reservation_trace_metadata", {})).items()
+            },
+            reservation_trace=tuple(
+                {str(k): v for k, v in dict(row).items()}
+                for row in data.get("reservation_trace", [])
+            ),
         )
 
 

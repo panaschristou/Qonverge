@@ -19,17 +19,27 @@ class Resource:
     qubits_in_use: int = 0
     queue: List["Task"] = field(default_factory=list)
 
+    def effective_mem_gb(self, task: "Task") -> float:
+        mem = max(0.0, float(task.mem_gb))
+        if self.memory_gb > 0.0 and mem > self.memory_gb:
+            return self.memory_gb
+        return mem
+
     def can_start(self, task: "Task", base: str) -> bool:
         if base in ("CPU", "GPU"):
             if self.devices_in_use >= self.num_devices:
                 return False
             if self.memory_gb > 0.0 and task.mem_gb > 0.0:
-                return (self.memory_in_use_gb + task.mem_gb) <= self.memory_gb
+                return (self.memory_in_use_gb + self.effective_mem_gb(task)) <= self.memory_gb
             return True
         if base in ("QA", "DQC"):
             if self.qubits <= 0 or task.qubits <= 0:
                 return True
             return (self.qubits_in_use + task.qubits) <= self.qubits
+        if self.devices_in_use >= self.num_devices:
+            return False
+        if self.memory_gb > 0.0 and task.mem_gb > 0.0:
+            return (self.memory_in_use_gb + self.effective_mem_gb(task)) <= self.memory_gb
         return self.devices_in_use < self.num_devices
 
 

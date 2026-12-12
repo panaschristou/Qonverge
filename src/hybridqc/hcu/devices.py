@@ -34,6 +34,35 @@ class ControlModel:
     dqc_ctrl_capacity: int = 1
 
 
+@dataclass
+class QAProviderNode:
+    key: str
+    label: str
+    qubits: int
+    qa_model: DWaveQAModel
+    control_model: Optional[ControlModel] = None
+    control_runtime: Optional[ControlRuntimeModel] = None
+    notes: str = ""
+    sources: Dict[str, str] = field(default_factory=dict)
+    assumptions: Dict[str, Any] = field(default_factory=dict)
+    node_name: Optional[str] = None
+
+    def resolved_node_name(self) -> str:
+        if self.node_name:
+            return self.node_name
+        return f"QA_{self.key.upper()}"
+
+    def require_complete(self) -> None:
+        missing = []
+        if self.qubits is None:
+            missing.append("qubits")
+        if self.qa_model is None:
+            missing.append("qa_model")
+        if missing:
+            raise ValueError(
+                f"Provider '{self.key}' missing required fields: {', '.join(missing)}"
+            )
+
 
 @dataclass
 class DQCProviderNode:
@@ -70,8 +99,19 @@ def ibm_default_node(*, qubits: int = 127) -> DQCProviderNode:
         key="ibm",
         label="IBM",
         qubits=qubits,
-        dqc_model=IBMDQCModel(),
+        dqc_model=IBMDQCModel.generic_ibm(),
         notes="Default IBM-like model.",
+    )
+
+
+def dwave_default_node(*, qubits: int = 0) -> QAProviderNode:
+    model = DWaveQAModel.generic()
+    return QAProviderNode(
+        key="dwave",
+        label="D-Wave",
+        qubits=qubits or model.num_qubits,
+        qa_model=model,
+        notes="Default D-Wave-like model.",
     )
 
 
@@ -243,9 +283,11 @@ __all__ = [
     "ControlModel",
     "ControlRuntimeModel",
     "DWaveQAModel",
+    "QAProviderNode",
     "DQCSubroutineModel",
     "IBMDQCModel",
     "DQCProviderNode",
+    "dwave_default_node",
     "ibm_default_node",
     "ionq_aria_node",
     "quantinuum_h2_node",

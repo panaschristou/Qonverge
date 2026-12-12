@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional
 
@@ -28,10 +28,42 @@ class NativePreparedInputs:
 
 def _raw_job_to_dict(job: object) -> dict:
     if isinstance(job, dict):
-        return dict(job)
-    data = dict(getattr(job, "__dict__", {}))
-    if not data:
-        raise TypeError("raw job must be a dict-like object or expose __dict__")
+        data = dict(job)
+    else:
+        data = dict(getattr(job, "__dict__", {}))
+        if not data:
+            raise TypeError("raw job must be a dict-like object or expose __dict__")
+    pubs = data.get("dqc_pubs")
+    if pubs:
+        pub_dicts = []
+        for pub in pubs:
+            if isinstance(pub, dict):
+                pub_dicts.append(dict(pub))
+            elif is_dataclass(pub):
+                pub_dicts.append(asdict(pub))
+            else:
+                pub_dict = dict(getattr(pub, "__dict__", {}))
+                if not pub_dict:
+                    raise TypeError("dqc_pubs entries must be dict-like or dataclass objects")
+                pub_dicts.append(pub_dict)
+        data["dqc_pubs"] = pub_dicts
+        data["dqc_pub_count"] = len(pub_dicts)
+        data["dqc_num_circuits"] = len(pub_dicts)
+        if pub_dicts:
+            first_shots = int(pub_dicts[0].get("shots", data.get("dqc_shots", 1_000)))
+            data["dqc_shots_per_pub"] = first_shots
+            data["dqc_shots"] = first_shots
+
+    pub_count = data.get("dqc_pub_count")
+    if pub_count is None:
+        data["dqc_pub_count"] = int(data.get("dqc_num_circuits", 64))
+    else:
+        data["dqc_num_circuits"] = int(pub_count)
+    shots_per_pub = data.get("dqc_shots_per_pub")
+    if shots_per_pub is None:
+        data["dqc_shots_per_pub"] = int(data.get("dqc_shots", 1_000))
+    else:
+        data["dqc_shots"] = int(shots_per_pub)
     return data
 
 
@@ -50,12 +82,9 @@ def _load_local_native_module() -> Optional[object]:
 
     root = Path(__file__).resolve().parents[3]
     candidates = (
-        root / "extensions" / "hcu_native_rust" / "target" / "release" / "libhcu_native_rs.dylib",
         root / "extensions" / "hcu_native_rust" / "target" / "debug" / "libhcu_native_rs.dylib",
+        root / "extensions" / "hcu_native_rust" / "target" / "release" / "libhcu_native_rs.dylib",
     )
-    built = next((p for p in candidates if p.exists()), None)
-    if built is None:
-        return None
 
     ext_suffix = next((s for s in importlib.machinery.EXTENSION_SUFFIXES if s.endswith(".so")), None)
     if ext_suffix is None:
@@ -64,21 +93,29 @@ def _load_local_native_module() -> Optional[object]:
     link_dir = Path(tempfile.gettempdir()) / "hybridqc_native_import"
     link_dir.mkdir(parents=True, exist_ok=True)
     link_path = link_dir / f"hcu_native_rs{ext_suffix}"
-    try:
-        if link_path.exists() or link_path.is_symlink():
+    for built in candidates:
+        if not built.exists():
+            continue
+        try:
+            if link_path.exists() or link_path.is_symlink():
+                link_path.unlink()
+            os.symlink(built, link_path)
+        except FileExistsError:
             link_path.unlink()
-        os.symlink(built, link_path)
-    except FileExistsError:
-        link_path.unlink()
-        os.symlink(built, link_path)
+            os.symlink(built, link_path)
 
-    spec = importlib.util.spec_from_file_location("hcu_native_rs", str(link_path))
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["hcu_native_rs"] = module
-    spec.loader.exec_module(module)
-    return module
+        spec = importlib.util.spec_from_file_location("hcu_native_rs", str(link_path))
+        if spec is None or spec.loader is None:
+            continue
+        try:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["hcu_native_rs"] = module
+            spec.loader.exec_module(module)
+        except ImportError:
+            sys.modules.pop("hcu_native_rs", None)
+            continue
+        return module
+    return None
 
 
 _native_mod = _load_local_native_module()
