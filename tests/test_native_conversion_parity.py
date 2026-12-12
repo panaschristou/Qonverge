@@ -10,8 +10,9 @@ from hybridqc.hcu.runtime_profiles import ControlRuntimeModel, DWaveQAModel, IBM
 from hybridqc.subroutines.qec import QECConfig
 from hybridqc.subroutines.qem import QEMConfig
 from hybridqc.hcu.topology import HCUCompleteGraph, make_default_hcu_graph
-from hybridqc.simulator.workloads.spec import JobSpec
+from hybridqc.simulator.workloads.spec import DQCPubSpec, JobSpec
 from hybridqc.simulator.workloads.profiles import DQC_ONLY_PIPELINE, FULL_PIPELINE
+from hybridqc.native import build_native_config, native_available, normalize_jobs_native
 from hybridqc.native.job_lowering import normalize_jobs
 from hybridqc.native.config import (
     normalize_compilation_config,
@@ -267,6 +268,144 @@ def test_native_conversion_keeps_full_stage_qec_compact_for_native_runtime() -> 
     assert "QEC_READOUT" not in stages
     assert "QEC_DECODE" not in stages
     assert sum(task.stage == "DQC" for task in native_tasks) == 1
+
+
+def test_native_conversion_emits_dqc_pub_interval_contract() -> None:
+    graph = make_default_hcu_graph(cpu_num_devices=1, gpu_num_devices=1)
+    pubs = (
+        DQCPubSpec(
+            pub_id="pub-a",
+            protected_lifetime_us=12.0,
+            shots=2,
+            setup_s=3.0e-6,
+            readout_reset_s=5.0e-6,
+            inter_pub_gap_s=7.0e-6,
+        ),
+        DQCPubSpec(
+            pub_id="pub-b",
+            protected_lifetime_us=20.0,
+            shots=1,
+            setup_s=11.0e-6,
+            readout_reset_s=0.0,
+        ),
+    )
+    native_jobs = normalize_jobs(
+        [JobSpec(job_id=6, pipeline=DQC_ONLY_PIPELINE, dqc_pubs=pubs)],
+        graph=graph,
+        qa_model=DWaveQAModel(),
+        dqc_model=IBMDQCModel(subjob_overhead_s=0.05),
+        control_runtime=ControlRuntimeModel(),
+        policy=FIFOPolicy(),
+        sim_seed=3,
+    )
+
+    meta = native_jobs[0].meta
+    assert meta["dqc_pub_count"] == 2
+    assert meta["dqc_total_shots"] == 3
+    assert meta["dqc_pub_shots_homogeneous"] is False
+    assert math.isclose(meta["qec_protected_lifetime_total_s"], 44.0e-6)
+    assert math.isclose(meta["dqc_qec_protected_total_s"], 44.0e-6)
+    assert math.isclose(meta["dqc_active_exec_total_s"], 44.0e-6)
+    assert math.isclose(meta["dqc_resource_occupied_total_s"], 75.0e-6)
+    assert meta["dqc_pubs"][0]["pub_id"] == "pub-a"
+    by_stage = {task.stage: task for task in native_jobs[0].tasks}
+    assert by_stage["DQC_CTRL_STAGE"].meta["dqc_batch_exec_units"] == 3
+    assert math.isclose(by_stage["DQC_CTRL_STAGE"].meta["dqc_batch_pred_s"], 75.0e-6)
+    assert math.isclose(by_stage["DQC"].duration_s, 75.0e-6)
+    assert meta["dqc_resource_occupied_intervals"] == [
+        {
+            "pub_index": 0,
+            "pub_id": "pub-a",
+            "start_s": 0.0,
+            "end_s": 44.0e-6,
+            "duration_s": 44.0e-6,
+            "shots": 2,
+        },
+        {
+            "pub_index": 1,
+            "pub_id": "pub-b",
+            "start_s": 44.0e-6,
+            "end_s": 75.0e-6,
+            "duration_s": 31.0e-6,
+            "shots": 1,
+        },
+    ]
+    assert meta["qec_protected_lifetime_intervals"] == [
+        {
+            "pub_index": 0,
+            "pub_id": "pub-a",
+            "start_s": 3.0e-6,
+            "protected_s": 12.0e-6,
+            "period_s": 17.0e-6,
+            "repeat_count": 2,
+            "total_protected_s": 24.0e-6,
+            "end_s": 32.0e-6,
+            "qec_enabled": True,
+        },
+        {
+            "pub_index": 1,
+            "pub_id": "pub-b",
+            "start_s": 55.0e-6,
+            "protected_s": 20.0e-6,
+            "period_s": 20.0e-6,
+            "repeat_count": 1,
+            "total_protected_s": 20.0e-6,
+            "end_s": 75.0e-6,
+            "qec_enabled": True,
+        },
+    ]
+
+
+def test_native_raw_normalization_emits_dqc_pub_interval_contract() -> None:
+    if not native_available():
+        return
+    graph = make_default_hcu_graph(cpu_num_devices=1, gpu_num_devices=1)
+    qec = QECConfig(enabled=True, model="full_stage", interval_scope="stage")
+    cfg = build_native_config(
+        graph=graph,
+        sim_cfg=SimConfig(seed=3),
+        policy=FIFOPolicy(),
+        qa_model=DWaveQAModel(),
+        dqc_model=IBMDQCModel(subjob_overhead_s=0.05),
+        control_runtime=ControlRuntimeModel(),
+        qec_cfg=qec,
+    )
+    pubs = (
+        DQCPubSpec(
+            pub_id="raw-a",
+            protected_lifetime_us=10.0,
+            shots=3,
+            setup_s=2.0e-6,
+            readout_reset_s=1.0e-6,
+            inter_pub_gap_s=4.0e-6,
+        ),
+        DQCPubSpec(
+            pub_id="raw-b",
+            protected_lifetime_us=25.0,
+            shots=2,
+            setup_s=5.0e-6,
+            readout_reset_s=3.0e-6,
+            resource_occupied_s=70.0e-6,
+        ),
+    )
+
+    native_jobs = normalize_jobs_native(
+        cfg,
+        [JobSpec(job_id=7, pipeline=DQC_ONLY_PIPELINE, dqc_pubs=pubs)],
+    )
+
+    meta = native_jobs[0].meta
+    assert meta["dqc_pub_count"] == 2
+    assert meta["dqc_total_shots"] == 5
+    assert meta["dqc_pub_shots_homogeneous"] is False
+    assert math.isclose(meta["qec_protected_lifetime_total_s"], 80.0e-6)
+    assert math.isclose(meta["dqc_qec_protected_total_s"], 80.0e-6)
+    assert math.isclose(meta["dqc_active_exec_total_s"], 80.0e-6)
+    assert math.isclose(meta["dqc_resource_occupied_total_s"], 109.0e-6)
+    by_stage = {task.stage: task for task in native_jobs[0].tasks}
+    assert by_stage["DQC_CTRL_STAGE"].meta["dqc_batch_exec_units"] == 5
+    assert math.isclose(by_stage["DQC_CTRL_STAGE"].meta["dqc_batch_pred_s"], 109.0e-6)
+    assert math.isclose(by_stage["DQC"].duration_s, 80.0e-6)
 
 
 def test_native_qec_config_carries_windowed_decoder_knobs() -> None:

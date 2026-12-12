@@ -238,6 +238,64 @@ def test_qec_surface_code_state_and_payloads_are_deterministic() -> None:
     assert complete is False
 
 
+def test_qec_interval_scope_pub_uses_single_pub_interval() -> None:
+    job = JobSpec(
+        job_id=45,
+        dqc_num_circuits=50,
+        dqc_shots=198,
+        dqc_circuit_len_us=90.2,
+        dqc_logical_qubits=4,
+    )
+    cfg = QECConfig(
+        enabled=True,
+        rounds=0,
+        cycle_s=1.1e-6,
+        interval_scope="pub",
+    )
+
+    ensure_qec_state(job, total_exec_s=50 * 198 * 90.2e-6, cfg=cfg)
+
+    assert job.meta["qec_interval_scope"] == "pub"
+    assert job.meta["qec_total_rounds"] == 82
+    assert job.meta["qec_round_exec_s"] == pytest.approx(90.2e-6 / 82)
+
+
+def test_qec_interval_rounds_cover_non_divisible_interval() -> None:
+    job = JobSpec(job_id=46, dqc_circuit_len_us=10.1, dqc_logical_qubits=4)
+    cfg = QECConfig(
+        enabled=True,
+        rounds=0,
+        cycle_s=1.0e-6,
+        interval_scope="pub",
+    )
+
+    ensure_qec_state(job, total_exec_s=10.1e-6, cfg=cfg)
+
+    assert job.meta["qec_total_rounds"] == 11
+    assert job.meta["qec_round_exec_s"] == pytest.approx(10.1e-6 / 11)
+
+
+def test_qec_interval_scope_legacy_aliases_are_canonicalized() -> None:
+    circuit_job = JobSpec(job_id=47, dqc_circuit_len_us=10.0, dqc_logical_qubits=4)
+    circuit_cfg = QECConfig(enabled=True, rounds=1, interval_scope="circuit")
+    ensure_qec_state(circuit_job, total_exec_s=0.1, cfg=circuit_cfg)
+
+    batch_job = JobSpec(job_id=48, dqc_circuit_len_us=10.0, dqc_logical_qubits=4)
+    batch_cfg = QECConfig(enabled=True, rounds=1, interval_scope="batch")
+    ensure_qec_state(batch_job, total_exec_s=0.1, cfg=batch_cfg)
+
+    assert circuit_job.meta["qec_interval_scope"] == "pub"
+    assert batch_job.meta["qec_interval_scope"] == "pub_group"
+
+
+def test_qec_full_stage_helper_excludes_experimental_windowed_models() -> None:
+    from hybridqc.subroutines.qec import qec_uses_full_stage
+
+    assert qec_uses_full_stage(QECConfig(enabled=True, model="full_stage"))
+    assert not qec_uses_full_stage(QECConfig(enabled=True, model="windowed_qec"))
+    assert not qec_uses_full_stage(QECConfig(enabled=True, model="predictive_windowed_qec"))
+
+
 def test_qec_windowed_streaming_decoder_knobs_affect_runtime_and_state() -> None:
     job = JobSpec(job_id=44, dqc_logical_qubits=4, dqc_num_circuits=8, dqc_shots=64)
     cfg = QECConfig(

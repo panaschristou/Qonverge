@@ -1,20 +1,15 @@
 use std::collections::HashMap;
 
+use crate::engine::qec::types::{QecOpKind, QecSegmentKey};
 use crate::model::types::NativeNodeSpec;
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum QecWorkKind {
-    Readout,
-    SyndromeTx,
-    Decode,
-    FeedbackTx,
-    CtrlApply,
-    DqcRound,
-}
+pub type DqcPartitionOwners = HashMap<String, Vec<Option<i64>>>;
+pub type DqcPartitionSizes = HashMap<String, Vec<i64>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QecWork {
-    pub kind: QecWorkKind,
+    pub(crate) segment_key: QecSegmentKey,
+    pub(crate) op: QecOpKind,
     pub pipeline_idx: usize,
     pub dqc_device: String,
     pub dqc_qubits: i64,
@@ -28,11 +23,11 @@ pub struct QecWork {
 
 impl QecWork {
     pub fn is_tx(&self) -> bool {
-        matches!(self.kind, QecWorkKind::SyndromeTx | QecWorkKind::FeedbackTx)
+        matches!(self.op, QecOpKind::SyndromeTx | QecOpKind::FeedbackTx)
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QueuedTask {
     pub job_id: i64,
     pub task_idx: Option<usize>,
@@ -90,7 +85,7 @@ pub fn init_dqc_partitions(
     nodes: &[NativeNodeSpec],
     partition_count: usize,
     partition_qubits: i64,
-) -> (HashMap<String, Vec<Option<i64>>>, HashMap<String, Vec<i64>>) {
+) -> (DqcPartitionOwners, DqcPartitionSizes) {
     let mut owners = HashMap::new();
     let mut sizes = HashMap::new();
     let parts = if partition_count == 0 {
@@ -143,7 +138,8 @@ mod tests {
     #[test]
     fn qec_work_identifies_transfer_kinds() {
         let mut work = QecWork {
-            kind: QecWorkKind::SyndromeTx,
+            segment_key: QecSegmentKey::new(1, 2, 0),
+            op: QecOpKind::SyndromeTx,
             pipeline_idx: 0,
             dqc_device: "DQC".to_string(),
             dqc_qubits: 10,
@@ -156,10 +152,10 @@ mod tests {
         };
         assert!(work.is_tx());
 
-        work.kind = QecWorkKind::FeedbackTx;
+        work.op = QecOpKind::FeedbackTx;
         assert!(work.is_tx());
 
-        work.kind = QecWorkKind::Decode;
+        work.op = QecOpKind::Decode;
         assert!(!work.is_tx());
     }
 

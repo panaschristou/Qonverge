@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Dict, Iterable, Optional
 
 from .links import ControllerQPULinkModel, CryogenicCoaxLink, Edge, HCUEdge, NVQLinkModel
@@ -18,7 +19,18 @@ class HCUCompleteGraph:
         return (u, v) in self.edges
 
     def edge_time_s(self, u: Node, v: Node, bytes_payload: int) -> float:
-        return self.edges[(u, v)].transfer_time_s(bytes_payload)
+        edge = self.edges[(u, v)]
+        payload = max(0, int(bytes_payload))
+        chunk_caps = [
+            int(self.nodes[name].memory_gb * 1_000_000_000)
+            for name in (u, v)
+            if name in self.nodes and self.nodes[name].memory_gb > 0.0
+        ]
+        max_chunk = min(chunk_caps) if chunk_caps else 0
+        chunks = max(1, math.ceil(payload / max_chunk)) if max_chunk > 0 and payload > max_chunk else 1
+        if edge.bandwidth_Bps <= 0.0:
+            return edge.latency_s * chunks
+        return (edge.latency_s * chunks) + (payload / edge.bandwidth_Bps)
 
 
 @dataclass
@@ -111,6 +123,7 @@ def make_default_hcu_graph(
     dqc_qubits: int = 127,
     qa_ctrl_num_devices: int = 1,
     dqc_ctrl_num_devices: int = 1,
+    controller_memory_gb: float = 16.0,
     nvq: Optional[NVQLinkModel] = None,
     ctrl_qpu_link: Optional[ControllerQPULinkModel] = None,
     qec_dedicated_num_devices: int = 1,
@@ -131,9 +144,9 @@ def make_default_hcu_graph(
     builder.add_node(
         "GPU", gpu_num_devices, memory_gb=80 * gpu_num_devices, notes="Accelerator GPUs"
     )
-    builder.add_node("QA_CTRL", qa_ctrl_num_devices, notes="QA controller/gateway")
+    builder.add_node("QA_CTRL", qa_ctrl_num_devices, memory_gb=controller_memory_gb, notes="QA controller/gateway")
     builder.add_node("QA", 1, qubits=qa_qubits, notes="Quantum Annealer")
-    builder.add_node("DQC_CTRL", dqc_ctrl_num_devices, notes="DQC controller/gateway")
+    builder.add_node("DQC_CTRL", dqc_ctrl_num_devices, memory_gb=controller_memory_gb, notes="DQC controller/gateway")
     builder.add_node("DQC", 1, qubits=dqc_qubits, notes="Digital Gate-Model QPU")
     if qec_dedicated_num_devices > 0:
         builder.add_node(

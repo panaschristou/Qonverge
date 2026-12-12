@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -28,9 +29,12 @@ class QECConfig:
     enabled: bool = False
     model: str = "full_stage"  # full_stage, fluid_*, windowed_qec, predictive_windowed_qec
     mode: str = "blocking"  # "blocking" or "pipelined"
-    full_stage_executor: str = "explicit"  # auto, explicit
+    full_stage_executor: str = "explicit"  # auto is accepted as explicit
     rounds: int = 0
     cycle_s: float = 0.0
+    # stage, pub, shot, pub_group. Legacy aliases: circuit -> pub, batch -> pub_group.
+    interval_scope: str = "stage"
+    interval_batch_executions: int = 1
     ctrl_readout_s: float = 0.0
     decode_s: float = 0.0
     ctrl_apply_s: float = 0.0
@@ -302,11 +306,7 @@ def normalize_code_family(family: str) -> str:
 
 
 def qec_uses_full_stage(cfg: QECConfig) -> bool:
-    return bool(cfg.enabled) and normalize_qec_model(cfg.model) in (
-        "full_stage",
-        "windowed_qec",
-        "predictive_windowed_qec",
-    )
+    return bool(cfg.enabled) and normalize_qec_model(cfg.model) == "full_stage"
 
 
 def qec_uses_fluid(cfg: QECConfig) -> bool:
@@ -392,6 +392,30 @@ def qec_code_stats(job: JobSpec, cfg: QECConfig) -> QECCodeStats:
     return QECCodeStats(family=family, distance=d, data_qubits=max(1, data), checks=max(1, checks))
 
 
+def normalize_qec_interval_scope(value: str) -> str:
+    scope = str(value).strip().lower() or "stage"
+    if scope == "circuit":
+        return "pub"
+    if scope == "batch":
+        return "pub_group"
+    if scope in {"pub", "shot", "pub_group", "stage"}:
+        return scope
+    return "stage"
+
+
+def qec_protected_interval_s(job: JobSpec, total_exec_s: float, cfg: QECConfig) -> float:
+    scope = normalize_qec_interval_scope(getattr(cfg, "interval_scope", "stage"))
+    circuit_s = max(0.0, float(getattr(job, "dqc_circuit_len_us", 0.0))) * 1e-6
+    if scope == "stage":
+        return max(0.0, float(total_exec_s))
+    if scope in {"pub", "shot"}:
+        return circuit_s if circuit_s > 0.0 else max(0.0, float(total_exec_s))
+    if scope == "pub_group":
+        batch = max(1, int(getattr(cfg, "interval_batch_executions", 1)))
+        return (circuit_s * float(batch)) if circuit_s > 0.0 else max(0.0, float(total_exec_s))
+    return max(0.0, float(total_exec_s))
+
+
 def ensure_qec_state(job: JobSpec, total_exec_s: float, cfg: QECConfig) -> None:
     if not cfg.enabled:
         return
@@ -399,13 +423,18 @@ def ensure_qec_state(job: JobSpec, total_exec_s: float, cfg: QECConfig) -> None:
     if "qec_total_rounds" in meta:
         return
     rounds = int(cfg.rounds)
+    protected_interval_s = qec_protected_interval_s(job, total_exec_s, cfg)
     if rounds <= 0:
         if cfg.cycle_s > 0.0:
-            rounds = max(1, int(total_exec_s / cfg.cycle_s))
+            rounds = max(1, int(math.ceil(protected_interval_s / cfg.cycle_s)))
         else:
             rounds = 1
     meta["qec_total_rounds"] = rounds
-    meta["qec_round_exec_s"] = total_exec_s / max(1, rounds)
+    meta["qec_round_exec_s"] = protected_interval_s / max(1, rounds)
+    meta["qec_interval_scope"] = normalize_qec_interval_scope(
+        getattr(cfg, "interval_scope", "stage")
+    )
+    meta["qec_protected_interval_s"] = protected_interval_s
     meta["qec_rounds_done"] = 0
     meta["qec_pending"] = 0
     meta["qec_wait_round"] = False

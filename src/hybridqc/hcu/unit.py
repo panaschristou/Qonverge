@@ -49,6 +49,19 @@ class HybridQuantumComputeUnit:
     def qa_job_time_s(self, shots: int) -> float:
         return self.qa.job_time_s(shots)
 
+    def qa_qpu_access_time_s(
+        self,
+        shots: int,
+        *,
+        physical_qubits_used: int = 0,
+        chain_length_mean: float = 0.0,
+    ) -> float:
+        return self.qa.qpu_access_time_s(
+            shots=shots,
+            physical_qubits_used=physical_qubits_used,
+            chain_length_mean=chain_length_mean,
+        )
+
     def dqc_job_time_s(
         self, num_circuits: int, shots: int, circuit_len_us: Optional[float] = None
     ) -> float:
@@ -88,7 +101,18 @@ class HybridQuantumComputeUnit:
         if stage == "DQC_CTRL_READOUT":
             return self.control_runtime.dqc_ctrl_readout_time_s()
         if stage == "QA":
-            return self.qa.exec_time_s(job.qa_shots)
+            meta = job.meta or {}
+            return self.qa.exec_time_s(
+                job.qa_shots,
+                physical_qubits_used=int(
+                    meta.get("qa_physical_qubits_used", meta.get("physical_qubits_used", 0))
+                    or 0
+                ),
+                chain_length_mean=float(
+                    meta.get("qa_chain_length_mean", meta.get("chain_length_mean", 0.0))
+                    or 0.0
+                ),
+            )
         if stage == "DQC":
             circuit_len_us = (
                 self.dqc.circuit_len_us_from_depth(job.dqc_depth)

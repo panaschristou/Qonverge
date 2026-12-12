@@ -55,6 +55,13 @@ def _classical_stage_time(
     return t_cpu
 
 
+def _qa_embedding_meta(job: JobSpec) -> tuple[int, float]:
+    meta = job.meta or {}
+    physical = meta.get("qa_physical_qubits_used", meta.get("physical_qubits_used", 0))
+    chain = meta.get("qa_chain_length_mean", meta.get("chain_length_mean", 0.0))
+    return int(physical or 0), float(chain or 0.0)
+
+
 def resolve_stage_device_and_duration(
     *,
     job: JobSpec,
@@ -106,7 +113,12 @@ def resolve_stage_device_and_duration(
         return qa_ctrl, control_runtime.qa_ctrl_program_time_s(qa_model)
     if stage == "QA":
         qa_node = get_qpu_node(job, "QA")
-        return qa_node, qa_model.exec_time_s(job.qa_shots)
+        physical_qubits_used, chain_length_mean = _qa_embedding_meta(job)
+        return qa_node, qa_model.exec_time_s(
+            job.qa_shots,
+            physical_qubits_used=physical_qubits_used,
+            chain_length_mean=chain_length_mean,
+        )
     if stage == "QA_CTRL_READOUT":
         qa_ctrl = get_ctrl_node(job, "QA_CTRL")
         return qa_ctrl, control_runtime.qa_ctrl_readout_time_s(qa_model, job.qa_shots)

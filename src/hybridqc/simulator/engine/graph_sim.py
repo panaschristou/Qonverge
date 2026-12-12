@@ -48,6 +48,7 @@ from hybridqc.subroutines.compilation import (
     ensure_compilation_state,
     needs_compilation,
     note_send_dqc,
+    payload_bytes as compilation_payload_bytes,
     start_compilation,
     validate_compilation_config,
 )
@@ -61,6 +62,7 @@ from hybridqc.subroutines.circuit_cutting import (
     ensure_cutting_state,
     exec_multiplier as cutting_exec_multiplier,
     fragment_qubits as cutting_fragment_qubits,
+    payload_bytes as cutting_payload_bytes,
     mark_post_completed as mark_cutting_post_completed,
     mark_prepared as mark_cutting_prepared,
     needs_pre as cutting_needs_pre,
@@ -78,6 +80,7 @@ from hybridqc.subroutines.qem import (
     mark_applied as mark_qem_applied,
     mark_calibrated as mark_qem_calibrated,
     needs_calibration as qem_needs_calibration,
+    payload_bytes as qem_payload_bytes,
     qem_next_post_stage,
     qem_next_pre_stage,
     validate_qem_config,
@@ -1311,6 +1314,11 @@ class HCUGraphSim:
 
     def _task_requirements(self, job: JobSpec, stage: Stage, device: Device) -> tuple[float, int]:
         base = self._base_node_name(device)
+        payload_bytes = self._payload_bytes_for_stage(job, stage)
+        if payload_bytes > 0:
+            payload_mem_gb = float(payload_bytes) / 1_000_000_000.0
+            if base not in ("QA", "DQC"):
+                return payload_mem_gb, 0
         if stage in ("PRE", "MID", "TRANSFORM", "POST"):
             return job.classical_mem_gb, 0
         if stage in COMPILATION_STAGES or stage in CUTTING_STAGES or stage in QEM_STAGES:
@@ -1327,6 +1335,27 @@ class HCUGraphSim:
             return 0.0, job.dqc_logical_qubits
         return 0.0, 0
 
+    def _payload_bytes_for_stage(self, job: JobSpec, stage: Stage) -> int:
+        if stage == "SEND_QA":
+            return max(0, int(job.qa_in_bytes))
+        if stage == "RECV_QA":
+            return max(0, int(self.control_runtime_model.qa_result_bytes(job.qa_out_bytes)))
+        if stage == "SEND_DQC":
+            return max(0, int(job.dqc_in_bytes))
+        if stage == "RECV_DQC":
+            return max(0, int(self.control_runtime_model.dqc_result_bytes(job.dqc_out_bytes)))
+        if stage in COMPILATION_STAGES:
+            return max(0, int(compilation_payload_bytes(job, self.compilation_cfg, stage)))
+        if stage in CUTTING_STAGES:
+            return max(0, int(cutting_payload_bytes(job, self.cutting_cfg, stage)))
+        if stage in QEM_STAGES:
+            return max(0, int(qem_payload_bytes(job, self.qem_cfg, stage)))
+        if stage == "QEC_SYNDROME_TX":
+            return max(0, int(qec_syndrome_bytes(job, self.qec_cfg)))
+        if stage == "QEC_FEEDBACK_TX":
+            return max(0, int(qec_feedback_bytes(job, self.qec_cfg)))
+        return 0
+
     def _task_fits(self, res: Resource, task: Task) -> bool:
         base = self._base_node_name(res.name)
         if base == "DQC" and self._uses_dqc_backend_reservation(task):
@@ -1335,9 +1364,17 @@ class HCUGraphSim:
 
     def _capacity_units(self, task: Task, base: str) -> float:
         if base in ("CPU", "GPU"):
+            res = self.resources.get(task.device)
+            if res is not None:
+                return res.effective_mem_gb(task)
             return task.mem_gb
         if base in ("QA", "DQC"):
             return float(task.qubits)
+        if task.mem_gb > 0.0:
+            res = self.resources.get(task.device)
+            if res is not None:
+                return res.effective_mem_gb(task)
+            return task.mem_gb
         return 1.0
 
     def _resource_load(self, res: Resource, base: str) -> float:
@@ -1431,11 +1468,11 @@ class HCUGraphSim:
                         self._reserve_dqc_region(task)
                     self._on_task_start(task)
                     res.devices_in_use += 1
-                    if base in ("CPU", "GPU"):
-                        res.memory_in_use_gb += task.mem_gb
-                    elif base in ("QA", "DQC"):
+                    if base in ("QA", "DQC"):
                         if not (base == "DQC" and self._uses_dqc_backend_reservation(task)):
                             res.qubits_in_use += task.qubits
+                    else:
+                        res.memory_in_use_gb += res.effective_mem_gb(task)
                     self.device_busy[dev] += task.duration_s * self._capacity_units(task, base)
                     self._schedule_task_done(task)
                     progressed = True
@@ -1446,11 +1483,11 @@ class HCUGraphSim:
         r = self.resources[task.device]
         base = self._base_node_name(task.device)
         r.devices_in_use -= 1
-        if base in ("CPU", "GPU"):
-            r.memory_in_use_gb -= task.mem_gb
-        elif base in ("QA", "DQC"):
+        if base in ("QA", "DQC"):
             if not (base == "DQC" and self._uses_dqc_backend_reservation(task)):
                 r.qubits_in_use -= task.qubits
+        else:
+            r.memory_in_use_gb -= r.effective_mem_gb(task)
         if r.devices_in_use < 0:
             raise RuntimeError("Resource underflow")
         if r.memory_in_use_gb < -1e-9 or r.qubits_in_use < 0:
@@ -2769,7 +2806,7 @@ class HCUGraphSimStep(HCUGraphSim):
                     self._on_task_start(task)
                     res.devices_in_use += 1
                     if base in ("CPU", "GPU"):
-                        res.memory_in_use_gb += task.mem_gb
+                        res.memory_in_use_gb += res.effective_mem_gb(task)
                     elif base in ("QA", "DQC"):
                         res.qubits_in_use += task.qubits
                     self._running[dev].append(RunningTask(task=task, remaining_s=task.duration_s))

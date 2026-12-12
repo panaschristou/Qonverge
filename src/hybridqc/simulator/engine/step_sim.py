@@ -295,9 +295,17 @@ class HCUSim:
 
     def _capacity_units(self, task: Task, base: str) -> float:
         if base in ("CPU", "GPU"):
+            res = self.resources.get(task.device)
+            if res is not None:
+                return res.effective_mem_gb(task)
             return task.mem_gb
         if base in ("QA", "DQC"):
             return float(task.qubits)
+        if task.mem_gb > 0.0:
+            res = self.resources.get(task.device)
+            if res is not None:
+                return res.effective_mem_gb(task)
+            return task.mem_gb
         return 1.0
 
     def _dispatch_all(self) -> None:
@@ -328,10 +336,10 @@ class HCUSim:
 
                     base = res.name
                     res.devices_in_use += 1
-                    if base in ("CPU", "GPU"):
-                        res.memory_in_use_gb += task.mem_gb
-                    elif base in ("QA", "DQC"):
+                    if base in ("QA", "DQC"):
                         res.qubits_in_use += task.qubits
+                    else:
+                        res.memory_in_use_gb += res.effective_mem_gb(task)
 
                     self.device_busy_time[res.name] += task.duration_s * self._capacity_units(task, base)
                     self._schedule_event(task)
@@ -341,10 +349,10 @@ class HCUSim:
         res = self.resources[task.device]
         base = res.name
         res.devices_in_use -= 1
-        if base in ("CPU", "GPU"):
-            res.memory_in_use_gb -= task.mem_gb
-        elif base in ("QA", "DQC"):
+        if base in ("QA", "DQC"):
             res.qubits_in_use -= task.qubits
+        else:
+            res.memory_in_use_gb -= res.effective_mem_gb(task)
         if res.devices_in_use < 0:
             raise RuntimeError("Resource underflow")
         if res.memory_in_use_gb < -1e-9 or res.qubits_in_use < 0:

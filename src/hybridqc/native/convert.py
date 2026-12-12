@@ -48,9 +48,6 @@ from hybridqc.hcu.runtime_profiles import (
 from hybridqc.simulator.engine.planning import DQCPlanCaps, order_dqc_batches, plan_dqc_batches_ffd
 from hybridqc.subroutines.qec import (
     QECConfig,
-    qec_decode_time_s,
-    qec_feedback_bytes,
-    qec_syndrome_bytes,
     qec_uses_full_stage,
 )
 from hybridqc.subroutines.qem import (
@@ -67,7 +64,7 @@ from hybridqc.subroutines.qem import (
 from hybridqc.subroutines.quality import TimeToTargetQualityModel
 from hybridqc.simulator.engine.runtime import resolve_stage_device_and_duration
 from hybridqc.hcu.topology import HCUCompleteGraph
-from hybridqc.simulator.workloads.spec import JobSpec, STAGES
+from hybridqc.simulator.workloads.spec import DQCPubSpec, JobSpec, STAGES
 
 from .interface import (
     NativeArrivalConfig,
@@ -271,6 +268,156 @@ def _job_circuit_len_us(job: JobSpec, dqc_model: IBMDQCModel) -> float:
     if job.gate_count_1q is not None and job.gate_count_2q is not None:
         return dqc_model.circuit_len_us_from_gates(job.gate_count_1q, job.gate_count_2q)
     return float(job.dqc_circuit_len_us)
+
+
+def _job_dqc_pub_count(job: JobSpec) -> int:
+    return int(job.effective_dqc_pub_count())
+
+
+def _job_dqc_shots_per_pub(job: JobSpec) -> int:
+    return int(job.effective_dqc_shots_per_pub())
+
+
+def _clean_metadata_float(value: float) -> float:
+    cleaned = round(float(value), 15)
+    if abs(cleaned) < 1e-18:
+        return 0.0
+    return cleaned
+
+
+def _job_dqc_pub_specs(job: JobSpec) -> tuple[DQCPubSpec, ...]:
+    pubs = getattr(job, "dqc_pubs", None)
+    if not pubs:
+        return ()
+    return tuple(pubs)
+
+
+def _dqc_pub_to_metadata(pub: DQCPubSpec, index: int) -> Dict[str, Any]:
+    pub_id = str(pub.pub_id or f"pub-{index}")
+    return {
+        "pub_index": int(index),
+        "pub_id": pub_id,
+        "shots": max(1, int(pub.shots)),
+        "protected_lifetime_us": _clean_metadata_float(pub.protected_lifetime_us),
+        "setup_s": _clean_metadata_float(pub.setup_s),
+        "readout_reset_s": _clean_metadata_float(pub.readout_reset_s),
+        "inter_pub_gap_s": _clean_metadata_float(pub.inter_pub_gap_s),
+        "resource_occupied_s": (
+            None
+            if pub.resource_occupied_s is None
+            else _clean_metadata_float(float(pub.resource_occupied_s))
+        ),
+        "parameter_bindings": max(1, int(pub.parameter_bindings)),
+        "observable_groups": max(1, int(pub.observable_groups)),
+        "qec_enabled": bool(pub.qec_enabled),
+    }
+
+
+def _dqc_pub_interval_contract(
+    job: JobSpec,
+    qem_cfg: Optional[QEMConfig],
+    cutting_cfg: Optional[CircuitCuttingConfig],
+) -> Optional[Dict[str, Any]]:
+    pubs = _job_dqc_pub_specs(job)
+    if not pubs:
+        return None
+
+    multiplier = _dqc_exec_multiplier(job, qem_cfg, cutting_cfg)
+    cursor_s = 0.0
+    protected_total_s = 0.0
+    total_shots = 0
+    shots_by_pub: list[int] = []
+    occupied_intervals: list[Dict[str, Any]] = []
+    protected_intervals: list[Dict[str, Any]] = []
+    pub_meta: list[Dict[str, Any]] = []
+
+    for index, pub in enumerate(pubs):
+        shots = max(1, int(pub.shots))
+        total_shots += shots
+        shots_by_pub.append(shots)
+        pub_id = str(pub.pub_id or f"pub-{index}")
+        setup_s = max(0.0, float(pub.setup_s)) * multiplier
+        protected_s = max(0.0, float(pub.protected_lifetime_us)) * 1e-6 * multiplier
+        readout_reset_s = max(0.0, float(pub.readout_reset_s)) * multiplier
+        inter_pub_gap_s = max(0.0, float(pub.inter_pub_gap_s)) * multiplier
+        period_s = protected_s + readout_reset_s
+        start_s = cursor_s
+        inferred_occupied_s = setup_s + float(shots) * period_s + inter_pub_gap_s
+        if pub.resource_occupied_s is None:
+            occupied_s = inferred_occupied_s
+        else:
+            measured_occupied_s = max(0.0, float(pub.resource_occupied_s)) * multiplier
+            occupied_s = max(measured_occupied_s, setup_s + float(shots) * protected_s)
+        protected_start_s = start_s + setup_s
+        protected_end_s = protected_start_s
+        if protected_s > 0.0 and shots > 0:
+            protected_end_s = protected_start_s + float(shots - 1) * period_s + protected_s
+        occupied_end_s = max(start_s + occupied_s, protected_end_s + inter_pub_gap_s)
+
+        pub_meta.append(_dqc_pub_to_metadata(pub, index))
+        occupied_intervals.append(
+            {
+                "pub_index": int(index),
+                "pub_id": pub_id,
+                "start_s": _clean_metadata_float(start_s),
+                "end_s": _clean_metadata_float(occupied_end_s),
+                "duration_s": _clean_metadata_float(occupied_end_s - start_s),
+                "shots": shots,
+            }
+        )
+        if bool(pub.qec_enabled) and protected_s > 0.0:
+            protected_intervals.append(
+                {
+                    "pub_index": int(index),
+                    "pub_id": pub_id,
+                    "start_s": _clean_metadata_float(protected_start_s),
+                    "protected_s": _clean_metadata_float(protected_s),
+                    "period_s": _clean_metadata_float(period_s),
+                    "repeat_count": shots,
+                    "total_protected_s": _clean_metadata_float(float(shots) * protected_s),
+                    "end_s": _clean_metadata_float(protected_end_s),
+                    "qec_enabled": True,
+                }
+            )
+            protected_total_s += float(shots) * protected_s
+        cursor_s = occupied_end_s
+
+    shots_homogeneous = len(set(shots_by_pub)) <= 1
+    shots_per_pub = shots_by_pub[0] if shots_by_pub else _job_dqc_shots_per_pub(job)
+    return {
+        "dqc_pub_count": len(pubs),
+        "dqc_shots_per_pub": shots_per_pub,
+        "dqc_total_shots": total_shots,
+        "dqc_pub_shots_homogeneous": shots_homogeneous,
+        "dqc_pub_exec_multiplier": _clean_metadata_float(multiplier),
+        "dqc_pubs": pub_meta,
+        "dqc_resource_occupied_total_s": _clean_metadata_float(cursor_s),
+        "dqc_resource_occupied_intervals": occupied_intervals,
+        "qec_protected_lifetime_total_s": _clean_metadata_float(protected_total_s),
+        "dqc_qec_protected_total_s": _clean_metadata_float(protected_total_s),
+        "qec_protected_lifetime_intervals": protected_intervals,
+    }
+
+
+def _job_dqc_protected_total_s(
+    job: JobSpec,
+    dqc_model: IBMDQCModel,
+    qem_cfg: Optional[QEMConfig],
+    cutting_cfg: Optional[CircuitCuttingConfig],
+) -> float:
+    contract = _dqc_pub_interval_contract(job, qem_cfg, cutting_cfg)
+    if contract is not None:
+        return float(contract["qec_protected_lifetime_total_s"])
+    dqc_pub_count = _job_dqc_pub_count(job)
+    dqc_shots_per_pub = _job_dqc_shots_per_pub(job)
+    dqc_circuit_len_us = float(_job_circuit_len_us(job, dqc_model))
+    return float(
+        dqc_circuit_len_us
+        * dqc_pub_count
+        * dqc_shots_per_pub
+        * 1e-6
+        * _dqc_exec_multiplier(job, qem_cfg, cutting_cfg)
+    )
 
 
 def normalize_sim_config(sim_cfg: Any) -> NativeSimConfig:
@@ -494,12 +641,21 @@ def normalize_qec_config(cfg: Optional[QECConfig]) -> NativeQECConfig:
         full_stage_executor=str(cfg.full_stage_executor),
         rounds=int(cfg.rounds),
         cycle_s=float(cfg.cycle_s),
+        interval_scope=str(getattr(cfg, "interval_scope", "stage")),
+        interval_batch_executions=int(getattr(cfg, "interval_batch_executions", 1)),
         ctrl_readout_s=float(cfg.ctrl_readout_s),
         decode_s=float(cfg.decode_s),
         ctrl_apply_s=float(cfg.ctrl_apply_s),
         syndrome_bytes=int(cfg.syndrome_bytes),
         feedback_bytes=int(cfg.feedback_bytes),
         backlog_limit=int(cfg.backlog_limit),
+        decode_batch_syndromes=int(cfg.decode_batch_syndromes),
+        decode_scale=float(cfg.decode_scale),
+        neural_model_load_s=float(cfg.neural_model_load_s),
+        decode_reference_syndromes=int(cfg.decode_reference_syndromes),
+        decode_reference_distance=int(cfg.decode_reference_distance),
+        bp_iterations=int(cfg.bp_iterations),
+        neural_model_params_m=float(cfg.neural_model_params_m),
         fluid_reference_active_dqc=int(cfg.fluid_reference_active_dqc),
         fluid_max_rho=float(cfg.fluid_max_rho),
         decoder=str(cfg.decoder),
@@ -507,6 +663,16 @@ def normalize_qec_config(cfg: Optional[QECConfig]) -> NativeQECConfig:
         compute_mode=str(cfg.compute_mode),
         code_family=str(cfg.code_family),
         code_distance=int(cfg.code_distance),
+        syndrome_bits_per_check=float(cfg.syndrome_bits_per_check),
+        feedback_bits_per_data_qubit=float(cfg.feedback_bits_per_data_qubit),
+        code_rate=float(cfg.code_rate),
+        code_instances=int(cfg.code_instances),
+        code_data_qubits=int(cfg.code_data_qubits),
+        code_checks=int(cfg.code_checks),
+        hgp_n1=int(cfg.hgp_n1),
+        hgp_k1=int(cfg.hgp_k1),
+        hgp_n2=int(cfg.hgp_n2),
+        hgp_k2=int(cfg.hgp_k2),
         window_rounds=int(cfg.window_rounds),
         overlap_rounds=int(cfg.overlap_rounds),
         commit_delay_rounds=int(cfg.commit_delay_rounds),
@@ -809,16 +975,23 @@ def _lower_job_to_tasks(
                 host_model=host_model,
                 replica_chooser=replica_chooser,
             )
-            pred_exec_units = int(job.dqc_num_circuits) * int(job.dqc_shots)
-            pred_per_circuit_us, pred_per_shot_us = dqc_model.overheads_us(job)
-            pred_circuit_len_us = _job_circuit_len_us(job, dqc_model)
-            pred_exec_s = dqc_model.exec_time_s(
-                int(job.dqc_num_circuits),
-                int(job.dqc_shots),
-                circuit_len_us=pred_circuit_len_us,
-                per_circuit_overhead_us=pred_per_circuit_us,
-                per_shot_overhead_us=pred_per_shot_us,
-            )
+            pred_pub_contract = _dqc_pub_interval_contract(job, qem_cfg, cutting_cfg)
+            if pred_pub_contract is not None:
+                pred_exec_units = int(pred_pub_contract["dqc_total_shots"])
+                pred_exec_s = float(pred_pub_contract["dqc_resource_occupied_total_s"])
+            else:
+                pred_pub_count = _job_dqc_pub_count(job)
+                pred_shots_per_pub = _job_dqc_shots_per_pub(job)
+                pred_exec_units = pred_pub_count * pred_shots_per_pub
+                pred_per_circuit_us, pred_per_shot_us = dqc_model.overheads_us(job)
+                pred_circuit_len_us = _job_circuit_len_us(job, dqc_model)
+                pred_exec_s = dqc_model.exec_time_s(
+                    pred_pub_count,
+                    pred_shots_per_pub,
+                    circuit_len_us=pred_circuit_len_us,
+                    per_circuit_overhead_us=pred_per_circuit_us,
+                    per_shot_overhead_us=pred_per_shot_us,
+                )
             tasks.append(
                 _make_task(
                     stage=stage,
@@ -852,19 +1025,23 @@ def _lower_job_to_tasks(
             )
             circuit_len_us = _job_circuit_len_us(job, dqc_model)
             per_circuit_overhead_us, per_shot_overhead_us = dqc_model.overheads_us(job)
-            dur = dqc_model.exec_time_s(
-                int(job.dqc_num_circuits),
-                int(job.dqc_shots),
-                circuit_len_us=circuit_len_us,
-                per_circuit_overhead_us=per_circuit_overhead_us,
-                per_shot_overhead_us=per_shot_overhead_us,
-            ) * dqc_multiplier
-            if qec_cfg is not None and qec_uses_full_stage(qec_cfg):
-                active_exec_s = (
-                    max(0.0, circuit_len_us)
-                    * float(max(1, int(job.dqc_num_circuits)) * max(1, int(job.dqc_shots)))
-                    * 1e-6
+            pub_count = _job_dqc_pub_count(job)
+            shots_per_pub = _job_dqc_shots_per_pub(job)
+            pub_contract = _dqc_pub_interval_contract(job, qem_cfg, cutting_cfg)
+            if pub_contract is not None:
+                dur = float(pub_contract["dqc_resource_occupied_total_s"])
+            else:
+                dur = dqc_model.exec_time_s(
+                    pub_count,
+                    shots_per_pub,
+                    circuit_len_us=circuit_len_us,
+                    per_circuit_overhead_us=per_circuit_overhead_us,
+                    per_shot_overhead_us=per_shot_overhead_us,
                 ) * dqc_multiplier
+            if qec_cfg is not None and qec_uses_full_stage(qec_cfg):
+                active_exec_s = _job_dqc_protected_total_s(
+                    job, dqc_model, qem_cfg, cutting_cfg
+                )
                 dur = max(0.0, active_exec_s)
             _, qubits = _task_requirements(job, stage, dev, cutting_cfg)
             tasks.append(
@@ -927,34 +1104,21 @@ def normalize_jobs(
     lowering_rng = random.Random(int(sim_seed))
     replica_chooser = ReplicaChooser(graph)
     for job_local in job_locals:
-        qec_meta: Dict[str, Any] = {}
-        if qec_cfg is not None and qec_cfg.enabled:
-            base_decode_s = float(control_runtime.qec_decode_time_s(qec_cfg))
-            decode_probe = copy.deepcopy(job_local)
-            qec_decode_first_s = qec_decode_time_s(
-                decode_probe,
-                qec_cfg,
-                base_decode_s,
-                track_state=True,
-            )
-            qec_decode_steady_s = qec_decode_time_s(
-                decode_probe,
-                qec_cfg,
-                base_decode_s,
-                track_state=True,
-            )
-            active_exec_total_s = (
-                max(0.0, _job_circuit_len_us(job_local, dqc_model))
-                * float(max(1, int(job_local.dqc_num_circuits)) * max(1, int(job_local.dqc_shots)))
-                * 1e-6
-            ) * _dqc_exec_multiplier(job_local, qem_cfg, cutting_cfg)
-            qec_meta = {
-                "qec_syndrome_bytes": int(qec_syndrome_bytes(job_local, qec_cfg)),
-                "qec_feedback_bytes": int(qec_feedback_bytes(job_local, qec_cfg)),
-                "qec_decode_first_s": float(qec_decode_first_s),
-                "qec_decode_steady_s": float(qec_decode_steady_s),
-                "qec_active_exec_total_s": float(active_exec_total_s),
-            }
+        dqc_pub_contract = _dqc_pub_interval_contract(job_local, qem_cfg, cutting_cfg)
+        dqc_pub_count = (
+            int(dqc_pub_contract["dqc_pub_count"])
+            if dqc_pub_contract is not None
+            else _job_dqc_pub_count(job_local)
+        )
+        dqc_shots_per_pub = (
+            int(dqc_pub_contract["dqc_shots_per_pub"])
+            if dqc_pub_contract is not None
+            else _job_dqc_shots_per_pub(job_local)
+        )
+        dqc_circuit_len_us = float(_job_circuit_len_us(job_local, dqc_model))
+        dqc_protected_total_s = _job_dqc_protected_total_s(
+            job_local, dqc_model, qem_cfg, cutting_cfg
+        )
         tasks = tuple(
             _lower_job_to_tasks(
                 job_local,
@@ -985,6 +1149,21 @@ def normalize_jobs(
                     "pipeline": list(job_local.pipeline or STAGES),
                     "conversion_mode": "subroutine_aware_stage_lowering",
                     "qa_shots": int(job_local.qa_shots),
+                    "dqc_pub_count": dqc_pub_count,
+                    "dqc_shots_per_pub": dqc_shots_per_pub,
+                    "dqc_parameter_bindings_per_pub": int(
+                        job_local.dqc_parameter_bindings_per_pub
+                    ),
+                    "dqc_observable_groups_per_pub": int(
+                        job_local.dqc_observable_groups_per_pub
+                    ),
+                    "dqc_runtime_execution_mode": str(job_local.dqc_runtime_execution_mode),
+                    "dqc_num_circuits": dqc_pub_count,
+                    "dqc_shots": dqc_shots_per_pub,
+                    "dqc_circuit_len_us": dqc_circuit_len_us,
+                    "dqc_active_exec_total_s": float(dqc_protected_total_s),
+                    **(dqc_pub_contract or {}),
+                    "dqc_logical_qubits": int(job_local.dqc_logical_qubits),
                     "cutting_fragment_qubits": (
                         int(cutting_fragment_qubits(job_local, cutting_cfg))
                         if cutting_cfg is not None and cutting_cfg.enabled
@@ -1009,7 +1188,6 @@ def normalize_jobs(
                         if "qa_success_p" in job_local.meta
                         else {}
                     ),
-                    **qec_meta,
                 },
             )
         )
