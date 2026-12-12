@@ -14,7 +14,10 @@ from hybridqc.simulator.engine import FIFOPolicy, SimConfig, run_policy_once
 from hybridqc.subroutines.compilation import CompilationConfig
 from hybridqc.subroutines.circuit_cutting import CircuitCuttingConfig
 from hybridqc.hcu.runtime_profiles import ControlRuntimeModel, DWaveQAModel, IBMDQCModel
+from hybridqc.subroutines.qec import qec_code_stats, qec_decode_time_s
+from hybridqc.subroutines.qec import _DECODER_PROFILES
 from hybridqc.subroutines.qec import QECConfig
+from hybridqc.subroutines.qec import qec_calibrated_decode_estimate
 from hybridqc.subroutines.qem import QEMConfig
 from hybridqc.hcu.topology import make_default_hcu_graph
 from hybridqc.hcu.topology import HCUCompleteGraph
@@ -30,6 +33,7 @@ from hybridqc.simulator.workloads.profiles import (
 from hybridqc.native import (
     build_native_config,
     native_available,
+    normalize_qec_config,
     normalize_jobs,
     normalize_jobs_native,
     prepare_inputs,
@@ -42,6 +46,19 @@ from hybridqc.native.schema_ids import BASE_ID, STAGE_ID, base_node_name
 TRACE_TIME_ABS_TOL = 5e-12
 SUMMARY_TIME_ABS_TOL = 5e-12
 TRACE_TIME_GRID_HZ = 1_000_000_000_000
+
+
+def test_native_qec_config_preserves_future_stage_scale_knobs() -> None:
+    qec = QECConfig(
+        enabled=True,
+        decode_scale=0.1,
+        transfer_scale=0.2,
+        controller_scale=0.3,
+    )
+    native = normalize_qec_config(qec)
+    assert native.decode_scale == pytest.approx(0.1)
+    assert native.transfer_scale == pytest.approx(0.2)
+    assert native.controller_scale == pytest.approx(0.3)
 
 
 def _interval_qec_jobs(n: int = 1) -> list[JobSpec]:
@@ -441,6 +458,7 @@ def _run_rust_interval_case(
     qec: QECConfig,
     *,
     graph: HCUCompleteGraph | None = None,
+    sim_cfg: SimConfig | None = None,
 ):
     cfg, native_jobs = _build_case(
         copy.deepcopy(jobs),
@@ -449,6 +467,7 @@ def _run_rust_interval_case(
         cutting=CircuitCuttingConfig(enabled=False),
         qem=QEMConfig(enabled=False),
         graph=graph,
+        sim_cfg=sim_cfg,
     )
     prepared = prepare_inputs(cfg, native_jobs)
     return simulate_once(cfg, native_jobs, allow_python_fallback=False, prepared_inputs=prepared)
@@ -489,11 +508,12 @@ def _build_case(
     cutting: CircuitCuttingConfig,
     qem: QEMConfig,
     graph: HCUCompleteGraph | None = None,
+    sim_cfg: SimConfig | None = None,
 ):
     graph = graph or make_default_hcu_graph(cpu_num_devices=2, gpu_num_devices=1)
     qa_model = DWaveQAModel()
     dqc_model = IBMDQCModel(subjob_overhead_s=0.05)
-    sim_cfg = SimConfig(seed=3)
+    sim_cfg = sim_cfg or SimConfig(seed=3)
     policy = FIFOPolicy()
     cfg = build_native_config(
         graph=graph,
@@ -700,6 +720,104 @@ def test_rust_qec_derives_decode_timing_from_native_config_when_qec_meta_missing
     assert result.qec_final_apply_s
 
 
+def _use_synthetic_profile(qec, monkeypatch):
+    import hybridqc.subroutines.qec as calibration
+
+    qec.machine_provider = "example"
+    qec.allocation_profile = "unit"
+    qec.calibration_version = "custom"
+    qec.decoder_provider = "example_gpu"
+    qec.decoder_backend = "example_mwpm"
+    key = calibration.QECCalibrationKey(
+        "example", "unit", "surface_rotated", "mwpm",
+        "example_gpu", "example_mwpm", "gpu",
+    )
+    model = calibration.QECPowerLawCalibration(intercept_s=2e-6, rounds_exp=1.0)
+    monkeypatch.setitem(calibration._CALIBRATED_DECODER_MODELS, key, model)
+
+
+def test_python_native_lowering_carries_qec_calibration_profile_selectors(monkeypatch) -> None:
+    jobs = _interval_qec_jobs(1)
+    qec = _real_interval_qec_config(
+        interval_scope="pub",
+        decoder="mwpm",
+        decode_device="GPU",
+        code_family="surface_rotated",
+        code_distance=7,
+    )
+    qec.rounds = 14
+    qec.decode_batch_syndromes = 16
+    qec.physical_error = 0.001
+    _use_synthetic_profile(qec, monkeypatch)
+    cfg, _native_jobs = _build_case(
+        copy.deepcopy(jobs),
+        qec=qec,
+        compilation=CompilationConfig(enabled=False),
+        cutting=CircuitCuttingConfig(enabled=False),
+        qem=QEMConfig(enabled=False),
+    )
+
+    native_qec = cfg.runtime.qec
+
+    assert native_qec.machine_provider == "example"
+    assert native_qec.allocation_profile == "unit"
+    assert native_qec.decoder_provider == "example_gpu"
+    assert native_qec.decoder_backend == "example_mwpm"
+    assert native_qec.physical_error == pytest.approx(0.001)
+    assert native_qec.calibrated_decode_intercept_s > 0.0
+    assert native_qec.calibrated_decode_source == "user"
+
+
+def test_rust_qec_uses_calibrated_decoder_profile_when_qec_meta_missing(monkeypatch) -> None:
+    if not native_available():
+        return
+    jobs = _interval_qec_jobs(1)
+    qec = _real_interval_qec_config(
+        interval_scope="pub",
+        decode_s=1e-9,
+        decoder="mwpm",
+        decode_device="GPU",
+        code_family="surface_rotated",
+        code_distance=7,
+    )
+    qec.rounds = 14
+    qec.decode_batch_syndromes = 16
+    qec.physical_error = 0.001
+    _use_synthetic_profile(qec, monkeypatch)
+    expected = qec_calibrated_decode_estimate(
+        JobSpec(job_id=99, dqc_logical_qubits=4),
+        qec,
+        track_state=False,
+    )
+    assert expected is not None
+    cfg, native_jobs = _build_case(
+        copy.deepcopy(jobs),
+        qec=qec,
+        compilation=CompilationConfig(enabled=False),
+        cutting=CircuitCuttingConfig(enabled=False),
+        qem=QEMConfig(enabled=False),
+    )
+    for key in ("qec_decode_first_s", "qec_decode_steady_s"):
+        assert key not in native_jobs[0].meta
+        native_jobs[0].meta.pop(key, None)
+
+    result = simulate_once(
+        cfg,
+        native_jobs,
+        allow_python_fallback=False,
+        prepared_inputs=prepare_inputs(cfg, native_jobs),
+    )
+
+    assert result.jobs_completed == 1
+    decode_count = result.stage_count["QEC_DECODE"]
+    per_decode_s = result.stage_service_time_s["QEC_DECODE"] / decode_count
+    assert per_decode_s == pytest.approx(
+        expected.calibrated_decode_s,
+        rel=0.0,
+        abs=1e-9,
+    )
+
+
 def test_python_native_lowering_is_deterministic_and_typed_for_profile_corpus() -> None:
     graph = make_default_hcu_graph(cpu_num_devices=2, gpu_num_devices=1)
     qa_model = DWaveQAModel()
@@ -753,6 +871,34 @@ def test_python_native_lowering_is_deterministic_and_typed_for_profile_corpus() 
                 if task.stage in {"QA", "DQC", "DQC_CTRL_STAGE", "DQC_CTRL_READOUT"}:
                     assert task.stage_id > 0, (workload, task)
                     assert task.device_base_id > 0, (workload, task)
+
+
+@pytest.mark.parametrize("decoder", sorted(_DECODER_PROFILES))
+@pytest.mark.parametrize("scaled", [False, True], ids=["reference", "scaled"])
+def test_generic_decoder_service_matches_python(decoder, scaled):
+    """Check the native timing table without data from a calibrated device."""
+    jobs = _interval_qec_jobs(1)
+    cfg = _real_interval_qec_config(
+        interval_scope="stage", decode_device="GPU", decoder=decoder, decode_s=4e-6,
+    )
+    cfg.rounds = 3
+    cfg.decode_reference_distance = cfg.code_distance
+    cfg.decode_reference_syndromes = qec_code_stats(jobs[0], cfg).checks
+    if scaled:
+        cfg.decode_reference_distance = 5
+        cfg.decode_reference_syndromes = 48
+        cfg.bp_iterations = 31
+        cfg.bp_osd_order = 2
+        cfg.window_rounds = 5
+        cfg.parallel_windows = 2
+
+    per_call = qec_decode_time_s(jobs[0], cfg, cfg.decode_s, track_state=False)
+    result = _run_rust_interval_case(jobs, cfg)
+    count = result.stage_count["QEC_DECODE"]
+    assert count > 0
+    actual = result.stage_service_time_s["QEC_DECODE"]
+    # V1 reports aggregate service time rounded to the nearest 10 ns.
+    assert actual == pytest.approx(count * per_call, abs=5e-9 + count * 1e-12, rel=0)
 
 
 @pytest.mark.parametrize("overrides", [

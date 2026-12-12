@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use crate::engine::signature::{
 };
 use crate::engine::dispatch::remove_queued;
 use crate::engine::event_queue::{Event, EventKind, EventQueue};
+use crate::engine::qec::types::QecTimingProfile;
 use crate::engine::qec::{NativeQECConfigFallback, QecDemand, QecJobParams, QecJobState};
 use crate::engine::resource_state::{
     init_dqc_cohort_start, init_dqc_partitions, init_dqc_reserved, QecWork, QueuedTask,
@@ -182,6 +184,7 @@ struct Engine {
     qec_fluid_task_rate_contrib: HashMap<(i64, usize), QecDemand>,
     qec_job_params: HashMap<i64, QecJobParams>,
     qec_states: HashMap<i64, QecJobState>,
+    qec_grounded_timing_cache: RefCell<HashMap<String, QecTimingProfile>>,
     qec_start_s: HashMap<String, f64>,
     qec_final_apply_s: HashMap<String, f64>,
     qec_reservation_metric_effects: Vec<QecReservationMetricEffect>,
@@ -433,6 +436,7 @@ impl Engine {
             qec_fluid_task_rate_contrib: HashMap::new(),
             qec_job_params,
             qec_states: HashMap::new(),
+            qec_grounded_timing_cache: RefCell::new(HashMap::new()),
             qec_start_s: HashMap::new(),
             qec_final_apply_s: HashMap::new(),
             qec_reservation_metric_effects: Vec::new(),

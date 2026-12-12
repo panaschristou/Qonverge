@@ -43,10 +43,19 @@ class QECConfig:
     decode_device: Device = "GPU"  # "CPU", "GPU", "DQC_CTRL", or "QEC_DEDICATED"
     compute_mode: str = "shared"  # "shared" or "dedicated"
     backlog_limit: int = 2
-    decoder: str = "mwpm"  # "mwpm", "union_find", "belief_propagation", "neural_rnn", "neural_gnn"
+    decoder: str = "mwpm"  # "mwpm", "union_find", "belief_propagation", "bp_osd", "bp_lsd", "belief_find", "neural_rnn", "neural_gnn"
     decode_batch_syndromes: int = 1
     decode_scale: float = 1.0
+    transfer_scale: float = 1.0
+    controller_scale: float = 1.0
     neural_model_load_s: float = 0.0
+    # Explicit base timings and generic scaling are the default.
+    machine_provider: str = "generic"
+    allocation_profile: str = "generic"
+    decoder_provider: str = "auto"
+    decoder_backend: str = "auto"
+    calibration_version: str = "off"
+    physical_error: float = 0.001
     fluid_reference_active_dqc: int = 1
     fluid_max_rho: float = 0.95
 
@@ -129,6 +138,68 @@ class QECCodeStats:
     checks: int
 
 
+@dataclass(frozen=True)
+class QECCalibrationKey:
+    machine_provider: str
+    allocation_profile: str
+    code_family: str
+    decoder: str
+    decoder_provider: str
+    decoder_backend: str
+    device: str
+
+
+@dataclass(frozen=True)
+class QECPowerLawCalibration:
+    intercept_s: float
+    distance_exp: float = 0.0
+    rounds_exp: float = 0.0
+    batch_exp: float = 0.0
+    physical_error_exp: float = 0.0
+    unit_kind: str = "decode"
+    source: str = "user"
+    calibration_version: str = "custom"
+    add_neural_model_load: bool = False
+
+    def estimate_s(self, *, distance: int, rounds: int, batch_size: int, physical_error: float) -> float:
+        p = min(max(float(physical_error), 1.0e-12), 1.0 - 1.0e-12)
+        return (
+            float(self.intercept_s)
+            * (float(max(1, distance)) ** float(self.distance_exp))
+            * (float(max(1, rounds)) ** float(self.rounds_exp))
+            * (float(max(1, batch_size)) ** float(self.batch_exp))
+            * (p ** float(self.physical_error_exp))
+        )
+
+
+@dataclass(frozen=True)
+class QECDecoderRuntimeEstimate:
+    total_s: float
+    calibrated_decode_s: float
+    unit_kind: str
+    source: str
+    calibration_version: str
+    neural_model_load_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class QECAllocationProfile:
+    machine_provider: str
+    allocation_profile: str
+    system: str
+    node_type: str
+    allocation_mode: str
+    cpu_model: str
+    gpu_model: str
+    allocated_gpus: int
+    allocated_slurm_cpus: int
+    allocated_physical_cores: int
+    allocated_memory_gib: int
+    gpu_memory_gb: int
+    driver_family: str
+    cuda_family: str
+
+
 _DECODER_PROFILES: Dict[str, QECDecoderProfile] = {
     # Relative factors track literature trends:
     # - union-find ~ near-linear and faster than MWPM on surface-code graphs
@@ -164,6 +235,18 @@ _DECODER_PROFILES: Dict[str, QECDecoderProfile] = {
         bp_iter_ref=20,
         bp_iter_alpha=0.03,
     ),
+    "bp_osd": QECDecoderProfile(
+        decode_factor=1.45,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=1.15,
+        size_exponent_qldpc=1.10,
+        distance_exponent_surface=0.75,
+        distance_exponent_qldpc=0.75,
+        bp_iter_ref=20,
+        bp_iter_alpha=0.03,
+        postprocess_alpha=0.18,
+    ),
     "bp_lsd": QECDecoderProfile(
         decode_factor=0.95,
         fixed_overhead_s=0.0,
@@ -175,6 +258,18 @@ _DECODER_PROFILES: Dict[str, QECDecoderProfile] = {
         bp_iter_ref=20,
         bp_iter_alpha=0.025,
         postprocess_alpha=0.10,
+    ),
+    "belief_find": QECDecoderProfile(
+        decode_factor=0.90,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=1.05,
+        size_exponent_qldpc=0.98,
+        distance_exponent_surface=0.65,
+        distance_exponent_qldpc=0.55,
+        bp_iter_ref=20,
+        bp_iter_alpha=0.022,
+        postprocess_alpha=0.08,
     ),
     "bp_otf": QECDecoderProfile(
         decode_factor=0.85,
@@ -235,6 +330,116 @@ _DECODER_PROFILES: Dict[str, QECDecoderProfile] = {
         neural_param_exponent=0.25,
         neural=True,
     ),
+    "neural_ising": QECDecoderProfile(
+        decode_factor=7.00,
+        fixed_overhead_s=12e-6,
+        default_decode_device="GPU",
+        size_exponent_surface=1.00,
+        size_exponent_qldpc=1.10,
+        distance_exponent_surface=0.7,
+        distance_exponent_qldpc=0.7,
+        neural_param_ref_m=0.912772,
+        neural_param_exponent=0.20,
+        neural=True,
+    ),
+    "sparse_blossom": QECDecoderProfile(
+        decode_factor=0.95,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=1.45,
+        size_exponent_qldpc=1.65,
+        distance_exponent_surface=0.9,
+        distance_exponent_qldpc=0.8,
+    ),
+    "fusion_blossom": QECDecoderProfile(
+        decode_factor=1.20,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=1.55,
+        size_exponent_qldpc=1.70,
+        distance_exponent_surface=1.0,
+        distance_exponent_qldpc=0.9,
+    ),
+    "fusion_blossom_windowed": QECDecoderProfile(
+        decode_factor=0.85,
+        fixed_overhead_s=1e-6,
+        default_decode_device="CPU",
+        size_exponent_surface=1.20,
+        size_exponent_qldpc=1.50,
+        distance_exponent_surface=0.7,
+        distance_exponent_qldpc=0.75,
+        streaming=True,
+        window_parallel_alpha=0.45,
+    ),
+    "fusion_blossom_official_streaming": QECDecoderProfile(
+        decode_factor=0.80,
+        fixed_overhead_s=1e-6,
+        default_decode_device="CPU",
+        size_exponent_surface=1.20,
+        size_exponent_qldpc=1.50,
+        distance_exponent_surface=0.7,
+        distance_exponent_qldpc=0.75,
+        streaming=True,
+        window_parallel_alpha=0.60,
+    ),
+    "parallel_window_fusion_blossom": QECDecoderProfile(
+        decode_factor=0.70,
+        fixed_overhead_s=1e-6,
+        default_decode_device="CPU",
+        size_exponent_surface=1.10,
+        size_exponent_qldpc=1.45,
+        distance_exponent_surface=0.65,
+        distance_exponent_qldpc=0.75,
+        streaming=True,
+        window_parallel_alpha=0.65,
+    ),
+    "parallel_window_pymatching": QECDecoderProfile(
+        decode_factor=0.72,
+        fixed_overhead_s=1e-6,
+        default_decode_device="CPU",
+        size_exponent_surface=1.10,
+        size_exponent_qldpc=1.45,
+        distance_exponent_surface=0.65,
+        distance_exponent_qldpc=0.75,
+        streaming=True,
+        window_parallel_alpha=0.65,
+    ),
+    "qecsim_toric_mwpm": QECDecoderProfile(
+        decode_factor=1.30,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=1.50,
+        size_exponent_qldpc=1.70,
+        distance_exponent_surface=1.0,
+        distance_exponent_qldpc=0.9,
+    ),
+    "qecsim_toric_stim_mpp_mwpm": QECDecoderProfile(
+        decode_factor=1.15,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=1.50,
+        size_exponent_qldpc=1.70,
+        distance_exponent_surface=1.0,
+        distance_exponent_qldpc=0.9,
+    ),
+    "qecsim_toric_stim_gate_mwpm": QECDecoderProfile(
+        decode_factor=1.25,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=1.55,
+        size_exponent_qldpc=1.70,
+        distance_exponent_surface=1.0,
+        distance_exponent_qldpc=0.9,
+    ),
+    "qecsim_color_mps": QECDecoderProfile(
+        decode_factor=3.00,
+        fixed_overhead_s=0.0,
+        default_decode_device="CPU",
+        size_exponent_surface=2.00,
+        size_exponent_qldpc=2.00,
+        distance_exponent_surface=2.0,
+        distance_exponent_qldpc=2.0,
+    ),
 }
 
 
@@ -255,12 +460,25 @@ def normalize_qec_model(model: str) -> str:
         "full_stage",
         "fluid_precomputed",
         "fluid_dynamic",
+        "fluid_stage_queue",
+        "fluid_chunked_stage_queue",
+        "fluid_chunked_stage_queue_poplog",
+        "fluid_chunked_stage_queue_tail",
+        "fluid_chunked_stage_queue_poplog_tail",
+        "fluid_chunked_stage_queue_lightcap",
+        "fluid_shared_resource_slack",
+        "fluid_auto_stage_queue",
         "windowed_qec",
         "predictive_windowed_qec",
     ):
         raise ValueError(
             "QEC model must be one of: 'full_stage', 'fluid_precomputed', "
-            "'fluid_dynamic', 'windowed_qec', 'predictive_windowed_qec'"
+            "'fluid_dynamic', 'fluid_stage_queue', 'fluid_chunked_stage_queue', "
+            "'fluid_chunked_stage_queue_poplog', 'fluid_chunked_stage_queue_tail', "
+            "'fluid_chunked_stage_queue_poplog_tail', 'fluid_chunked_stage_queue_lightcap', "
+            "'fluid_shared_resource_slack', 'fluid_auto_stage_queue', "
+            "'windowed_qec', "
+            "'predictive_windowed_qec'"
         )
     return m
 
@@ -305,16 +523,518 @@ def normalize_code_family(family: str) -> str:
     return f
 
 
+def _norm_calibration_field(value: object) -> str:
+    return str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+
+_QEC_ALLOCATION_PROFILES: Dict[Tuple[str, str], QECAllocationProfile] = {}
+_CALIBRATED_DECODER_MODELS: Dict[QECCalibrationKey, QECPowerLawCalibration] = {}
+
+
+def qec_allocation_profile(
+    machine_provider: str,
+    allocation_profile: str,
+) -> Optional[QECAllocationProfile]:
+    key = (
+        _norm_calibration_field(machine_provider),
+        _norm_calibration_field(allocation_profile),
+    )
+    return _QEC_ALLOCATION_PROFILES.get(key)
+
+
+def _resolve_qec_calibration(
+    cfg: QECConfig,
+    *,
+    code_family: Optional[str] = None,
+    decoder: Optional[str] = None,
+) -> Optional[Tuple[QECCalibrationKey, QECPowerLawCalibration]]:
+    """Use generic timings unless the caller selects a known profile."""
+    generic = {"", "generic", "theoretical", "fallback", "off", "none", "disabled", "auto", "default"}
+    version = _norm_calibration_field(cfg.calibration_version)
+    selectors = tuple(_norm_calibration_field(value) for value in (
+        cfg.machine_provider, cfg.allocation_profile, cfg.decoder_provider, cfg.decoder_backend,
+    ))
+    if version in generic and all(value in generic for value in selectors):
+        return None
+    machine, allocation, provider, backend = selectors
+    key = QECCalibrationKey(
+        machine, allocation, code_family or normalize_code_family(cfg.code_family),
+        decoder or normalize_decoder(cfg.decoder), provider, backend,
+        _norm_calibration_field(cfg.decode_device),
+    )
+    model = _CALIBRATED_DECODER_MODELS.get(key)
+    if model is None or version != _norm_calibration_field(model.calibration_version):
+        raise ValueError(
+            "Requested decoder timing profile is unavailable. "
+            "Use generic selectors and supply decode_s for explicit timing."
+        )
+    return key, model
+
+
+def qec_calibrated_model(
+    cfg: QECConfig,
+    *,
+    code_family: Optional[str] = None,
+    decoder: Optional[str] = None,
+) -> Optional[QECPowerLawCalibration]:
+    resolved = _resolve_qec_calibration(cfg, code_family=code_family, decoder=decoder)
+    return None if resolved is None else resolved[1]
+
+
+def qec_calibrated_decode_estimate(
+    job: JobSpec,
+    cfg: QECConfig,
+    *,
+    track_state: bool = True,
+) -> Optional[QECDecoderRuntimeEstimate]:
+    decoder = normalize_decoder(cfg.decoder)
+    stats = qec_code_stats(job, cfg)
+    resolved = _resolve_qec_calibration(cfg, code_family=stats.family, decoder=decoder)
+    if resolved is None:
+        return None
+    key, model = resolved
+
+    rounds = int(cfg.rounds) if int(cfg.rounds) > 0 else stats.distance
+    batch = max(1, int(cfg.decode_batch_syndromes))
+    decode_s = model.estimate_s(
+        distance=stats.distance,
+        rounds=max(1, rounds),
+        batch_size=batch,
+        physical_error=float(cfg.physical_error),
+    )
+    decode_s *= max(0.0, float(cfg.decode_scale))
+    if cfg.decoder_timeout_s > 0.0:
+        decode_s = min(decode_s, float(cfg.decoder_timeout_s))
+
+    load_s = 0.0
+    if model.add_neural_model_load and not bool(job.meta.get("qec_decode_warm", False)):
+        load_s = max(0.0, float(cfg.neural_model_load_s))
+        if track_state:
+            job.meta["qec_decode_warm"] = True
+
+    total_s = decode_s + load_s
+    if track_state:
+        job.meta["qec_decode_runs"] = int(job.meta.get("qec_decode_runs", 0)) + 1
+        job.meta["qec_calibration_source"] = model.source
+        job.meta["qec_calibration_version"] = model.calibration_version
+        job.meta["qec_calibration_unit_kind"] = model.unit_kind
+        job.meta["qec_machine_provider"] = key.machine_provider
+        job.meta["qec_allocation_profile"] = key.allocation_profile
+        job.meta["qec_decoder_provider"] = key.decoder_provider
+        job.meta["qec_decoder_backend"] = key.decoder_backend
+        job.meta["qec_decoder_device"] = key.device
+        job.meta["qec_calibrated_decode_s"] = decode_s
+        job.meta["qec_neural_model_load_s"] = load_s
+        allocation = qec_allocation_profile(key.machine_provider, key.allocation_profile)
+        if allocation is not None:
+            job.meta["qec_allocation_mode"] = allocation.allocation_mode
+            job.meta["qec_cpu_model"] = allocation.cpu_model
+            job.meta["qec_gpu_model"] = allocation.gpu_model
+            job.meta["qec_allocated_gpus"] = allocation.allocated_gpus
+            job.meta["qec_allocated_slurm_cpus"] = allocation.allocated_slurm_cpus
+            job.meta["qec_allocated_physical_cores"] = allocation.allocated_physical_cores
+            job.meta["qec_allocated_memory_gib"] = allocation.allocated_memory_gib
+
+    return QECDecoderRuntimeEstimate(
+        total_s=total_s,
+        calibrated_decode_s=decode_s,
+        unit_kind=model.unit_kind,
+        source=model.source,
+        calibration_version=model.calibration_version,
+        neural_model_load_s=load_s,
+    )
+
+
 def qec_uses_full_stage(cfg: QECConfig) -> bool:
     return bool(cfg.enabled) and normalize_qec_model(cfg.model) == "full_stage"
 
 
 def qec_uses_fluid(cfg: QECConfig) -> bool:
-    return bool(cfg.enabled) and normalize_qec_model(cfg.model) in ("fluid_precomputed", "fluid_dynamic")
+    return bool(cfg.enabled) and normalize_qec_model(cfg.model) in (
+        "fluid_precomputed",
+        "fluid_dynamic",
+        "fluid_stage_queue",
+        "fluid_chunked_stage_queue",
+        "fluid_chunked_stage_queue_poplog",
+        "fluid_chunked_stage_queue_tail",
+        "fluid_chunked_stage_queue_poplog_tail",
+        "fluid_chunked_stage_queue_lightcap",
+        "fluid_shared_resource_slack",
+        "fluid_auto_stage_queue",
+    )
 
 
 def qec_uses_dynamic_fluid(cfg: QECConfig) -> bool:
     return bool(cfg.enabled) and normalize_qec_model(cfg.model) == "fluid_dynamic"
+
+
+def qec_uses_stage_queue_fluid(cfg: QECConfig) -> bool:
+    return bool(cfg.enabled) and normalize_qec_model(cfg.model) in (
+        "fluid_stage_queue",
+        "fluid_chunked_stage_queue",
+        "fluid_chunked_stage_queue_poplog",
+        "fluid_chunked_stage_queue_tail",
+        "fluid_chunked_stage_queue_poplog_tail",
+        "fluid_chunked_stage_queue_lightcap",
+        "fluid_shared_resource_slack",
+        "fluid_auto_stage_queue",
+    )
+
+
+def qec_uses_chunked_stage_queue_fluid(cfg: QECConfig) -> bool:
+    return bool(cfg.enabled) and normalize_qec_model(cfg.model) in {
+        "fluid_chunked_stage_queue",
+        "fluid_chunked_stage_queue_poplog",
+        "fluid_chunked_stage_queue_tail",
+        "fluid_chunked_stage_queue_poplog_tail",
+        "fluid_chunked_stage_queue_lightcap",
+        "fluid_shared_resource_slack",
+        "fluid_auto_stage_queue",
+    }
+
+
+def qec_uses_shared_resource_slack_fluid(cfg: QECConfig) -> bool:
+    return bool(cfg.enabled) and normalize_qec_model(cfg.model) == "fluid_shared_resource_slack"
+
+
+def qec_uses_auto_stage_queue_fluid(cfg: QECConfig) -> bool:
+    return bool(cfg.enabled) and normalize_qec_model(cfg.model) == "fluid_auto_stage_queue"
+
+
+def qec_stage_queue_retention_variant(cfg: QECConfig) -> str:
+    model = normalize_qec_model(cfg.model)
+    if model == "fluid_chunked_stage_queue":
+        return "light_load_cap"
+    if model == "fluid_chunked_stage_queue_poplog":
+        return "population_log"
+    if model == "fluid_chunked_stage_queue_tail":
+        return "tail_boost"
+    if model == "fluid_chunked_stage_queue_poplog_tail":
+        return "population_log_tail"
+    if model == "fluid_chunked_stage_queue_lightcap":
+        return "light_load_cap"
+    if model == "fluid_shared_resource_slack":
+        return "light_load_cap"
+    if model == "fluid_auto_stage_queue":
+        return "light_load_cap"
+    return "saturated"
+
+
+def qec_stage_queue_light_shared_resource_slack(
+    *,
+    decode_resource_base: str,
+    decode_s: float,
+    syndrome_link_s: float,
+    feedback_link_s: float,
+    light_decode_ratio: float = 0.5,
+) -> bool:
+    base = str(decode_resource_base or "").strip().upper()
+    if base not in {"CPU", "GPU"}:
+        return False
+    endpoint_s = max(0.0, float(syndrome_link_s)) + max(0.0, float(feedback_link_s))
+    if endpoint_s <= 0.0:
+        return False
+    return max(0.0, float(decode_s)) <= max(0.0, float(light_decode_ratio)) * endpoint_s
+
+
+def qec_stage_queue_heavy_shared_tail_s(
+    *,
+    decode_resource_base: str,
+    qec_service_s: float,
+    decode_s: float,
+    syndrome_link_s: float,
+    feedback_link_s: float,
+    dqc_population_pressure: float,
+) -> float:
+    base = str(decode_resource_base or "").strip().upper()
+    if base not in {"CPU", "GPU"}:
+        return 0.0
+    if qec_stage_queue_light_shared_resource_slack(
+        decode_resource_base=base,
+        decode_s=decode_s,
+        syndrome_link_s=syndrome_link_s,
+        feedback_link_s=feedback_link_s,
+    ):
+        return 0.0
+    service = max(0.0, float(qec_service_s))
+    if service <= 0.0:
+        return 0.0
+    population = max(1.0, float(dqc_population_pressure))
+    population_fraction = max(0.0, population - 1.0) / population
+    if population_fraction <= 0.0:
+        return 0.0
+    decode = max(0.0, float(decode_s))
+    endpoint = max(0.0, float(syndrome_link_s)) + max(0.0, float(feedback_link_s))
+    decode_fraction = decode / max(1e-12, decode + endpoint)
+    decode_weight = 0.28 if base == "GPU" else 0.10
+    coefficient = 0.08 + decode_weight * decode_fraction
+    return min(0.40 * service, coefficient * service * population_fraction)
+
+
+def qec_stage_queue_light_single_shared_tail_s(
+    *,
+    decode_resource_base: str,
+    decode_s: float,
+    syndrome_link_s: float,
+    feedback_link_s: float,
+    dqc_population_pressure: float,
+) -> float:
+    base = str(decode_resource_base or "").strip().upper()
+    if base not in {"CPU", "GPU"}:
+        return 0.0
+    if max(1.0, float(dqc_population_pressure)) > 1.0:
+        return 0.0
+    if not qec_stage_queue_light_shared_resource_slack(
+        decode_resource_base=base,
+        decode_s=decode_s,
+        syndrome_link_s=syndrome_link_s,
+        feedback_link_s=feedback_link_s,
+    ):
+        return 0.0
+    endpoint = max(0.0, float(syndrome_link_s)) + max(0.0, float(feedback_link_s))
+    return 0.10 * endpoint
+
+
+def qec_stage_queue_stage_capacities(
+    *,
+    decode_resource_base: str,
+    ctrl_capacity: float,
+    decode_capacity: float,
+    shared_resource_slack: bool = False,
+    auto_shared_resource_slack: bool = False,
+    decode_s: float = 0.0,
+    syndrome_link_s: float = 0.0,
+    feedback_link_s: float = 0.0,
+) -> Dict[str, float]:
+    ctrl = max(1.0, float(ctrl_capacity))
+    decode = max(1.0, float(decode_capacity))
+    base = str(decode_resource_base or "").strip().upper()
+    syndrome = ctrl
+    feedback = ctrl
+    coupling = qec_stage_queue_decode_endpoint_coupling(base, decode_capacity=decode)
+    use_shared_slack = bool(shared_resource_slack) or (
+        bool(auto_shared_resource_slack)
+        and qec_stage_queue_light_shared_resource_slack(
+            decode_resource_base=base,
+            decode_s=decode_s,
+            syndrome_link_s=syndrome_link_s,
+            feedback_link_s=feedback_link_s,
+        )
+    )
+    if use_shared_slack and base in {"CPU", "GPU"}:
+        syndrome = decode
+        feedback = decode
+        coupling = 0.0
+    elif base == "DQC_CTRL":
+        syndrome = ctrl
+        feedback = ctrl
+        coupling = 0.0
+    return {
+        "ctrl_capacity": ctrl,
+        "syndrome_link_capacity": syndrome,
+        "decode_capacity": decode,
+        "feedback_link_capacity": feedback,
+        "decode_endpoint_coupling": max(0.0, min(1.0, coupling)),
+    }
+
+
+def qec_stage_queue_completion_s(
+    *,
+    rounds: int,
+    cycle_s: float,
+    readout_s: float,
+    syndrome_tx_s: float,
+    decode_s: float,
+    feedback_tx_s: float,
+    apply_s: float,
+    ctrl_capacity: int = 1,
+    syndrome_link_capacity: int = 1,
+    decode_capacity: int = 1,
+    feedback_link_capacity: int = 1,
+    backlog_limit: int = 1,
+    couple_decode_endpoint: bool = False,
+    decode_endpoint_coupling: float = 1.0,
+) -> float:
+    """Approximate QEC drain with a deterministic staged tandem queue.
+
+    Each QEC round arrives every ``cycle_s`` seconds and must pass through
+    readout, syndrome transfer, decode, feedback transfer, and control apply.
+    Stages preserve dependency order while resource pools preserve queueing
+    pressure. This is still a fluid/aggregate model because it returns only
+    the final drain time, not per-event trace records.
+    """
+
+    r = max(0, int(rounds))
+    if r <= 0:
+        return 0.0
+    cycle = max(1e-12, float(cycle_s))
+    stages = (
+        max(0.0, float(readout_s)) / float(max(1, int(ctrl_capacity))),
+        max(0.0, float(syndrome_tx_s)) / float(max(1, int(syndrome_link_capacity))),
+        max(0.0, float(decode_s)) / float(max(1, int(decode_capacity))),
+        max(0.0, float(feedback_tx_s)) / float(max(1, int(feedback_link_capacity))),
+        max(0.0, float(apply_s)) / float(max(1, int(ctrl_capacity))),
+    )
+    first_round_latency = sum(stages)
+    if couple_decode_endpoint:
+        ctrl_lane = stages[0] + stages[4]
+        decode_endpoint_stages = stages[1:4]
+        decode_endpoint_uncoupled = max(decode_endpoint_stages)
+        decode_endpoint_sum = sum(decode_endpoint_stages)
+        coupling = min(1.0, max(0.0, float(decode_endpoint_coupling)))
+        decode_endpoint_lane = decode_endpoint_uncoupled + coupling * (
+            decode_endpoint_sum - decode_endpoint_uncoupled
+        )
+        bottleneck_spacing = max(cycle, ctrl_lane, decode_endpoint_lane)
+    else:
+        bottleneck_spacing = max((cycle, *stages))
+    return cycle + first_round_latency + float(r - 1) * bottleneck_spacing
+
+
+def qec_stage_queue_decode_endpoint_coupling(
+    decode_resource_base: str,
+    *,
+    decode_capacity: float = 1.0,
+) -> float:
+    base = str(decode_resource_base or "").strip().upper()
+    if base in ("DQC_CTRL", "QEC_DEDICATED"):
+        return 0.0
+    if base == "GPU":
+        return 1.0
+    if base == "CPU":
+        return min(0.5, 1.0 / max(1.0, float(decode_capacity)))
+    return 0.5
+
+
+def qec_stage_queue_downstream_backpressure_weight(
+    decode_resource_base: str,
+    *,
+    decode_capacity: float = 1.0,
+) -> float:
+    base = str(decode_resource_base or "").strip().upper()
+    if base == "GPU":
+        return 0.5
+    if base == "CPU":
+        return 0.25 * qec_stage_queue_decode_endpoint_coupling(
+            base,
+            decode_capacity=decode_capacity,
+        )
+    return 0.25 * qec_stage_queue_decode_endpoint_coupling(
+        base,
+        decode_capacity=decode_capacity,
+    )
+
+
+def qec_stage_queue_effective_duration_s(
+    *,
+    nominal_s: float,
+    protected_s: float,
+    completion_s: float,
+    rounds: float,
+    ctrl_s: float,
+    decode_s: float,
+    syndrome_link_s: float,
+    feedback_link_s: float,
+    downstream_backpressure_s: float = 0.0,
+    downstream_backpressure_weight: float = 0.0,
+) -> float:
+    """Blend stage-queue replacement and drain-guard timing.
+
+    Light QEC regimes can overlap enough of the staged drain that replacing
+    the protected interval with the queue completion time is more accurate.
+    Heavy decoder regimes behave like a protected interval plus a drain guard.
+    The blend is based on aggregate QEC service relative to protected DQC work,
+    so it depends on modeled load rather than a decoder name.
+    """
+
+    protected = max(0.0, float(protected_s))
+    completion = max(0.0, float(completion_s))
+    guard = max(0.0, float(nominal_s)) + max(0.0, completion - protected)
+    qec_service = max(0.0, float(rounds)) * (
+        max(0.0, float(ctrl_s))
+        + max(0.0, float(decode_s))
+        + max(0.0, float(syndrome_link_s))
+        + max(0.0, float(feedback_link_s))
+    )
+    load_ratio = qec_service / max(1e-12, protected)
+    drain_blend = min(1.0, max(0.0, (load_ratio - 0.5) / 4.0))
+    backpressure = max(0.0, float(downstream_backpressure_s)) * min(
+        1.0,
+        max(0.0, float(downstream_backpressure_weight)),
+    )
+    return completion + drain_blend * (guard - completion) + backpressure
+
+
+def qec_stage_queue_retention_s(
+    *,
+    rounds: float,
+    qec_service_s: float,
+    protected_s: float,
+    completion_s: float,
+    active_dqc: int,
+    dqc_queue_pressure: float = 1.0,
+    dqc_queue_density: float = 0.0,
+    dqc_population_pressure: float = 1.0,
+    retention_variant: str = "saturated",
+) -> float:
+    """Estimate collapsed-order retention for chunked sparse-fluid QEC.
+
+    The stage-queue fluid model preserves QEC service demand but collapses many
+    micro-events into one duration.  When multiple protected DQC intervals are
+    active, this can erase some DQC wait created by short QEC stages repeatedly
+    re-entering shared frontiers.  This correction is intentionally zero for a
+    single active protected interval and bounded by aggregate QEC service.
+    """
+
+    active = max(1, int(active_dqc))
+    if active <= 1:
+        return 0.0
+    pressure = max(0.0, float(dqc_queue_pressure))
+    if pressure <= 1.0:
+        return 0.0
+    density = max(0.0, float(dqc_queue_density))
+    density_threshold = 1.5
+    if density <= density_threshold:
+        return 0.0
+    population_pressure = max(0.0, float(dqc_population_pressure))
+    if population_pressure <= 1.0:
+        return 0.0
+    service = max(0.0, float(qec_service_s))
+    if service <= 0.0 or float(rounds) <= 0.0:
+        return 0.0
+    protected = max(1e-12, float(protected_s))
+    completion = max(0.0, float(completion_s))
+    concurrent_fraction = float(active - 1) / float(active)
+    backlog_fraction = min(1.0, max(0.0, pressure - 1.0) / 3.0)
+    density_fraction = min(1.0, max(0.0, density - density_threshold) / 1.5)
+    variant = str(retention_variant or "saturated").strip().lower()
+    if variant in {"population_log", "population_log_tail"}:
+        population_fraction = min(3.0, max(0.0, math.log2(max(1.0, population_pressure))))
+    else:
+        population_fraction = min(1.0, max(0.0, population_pressure - 1.0))
+    drain_pressure = max(0.0, completion - protected) / protected
+    drain_discount = 1.0 / (1.0 + drain_pressure * drain_pressure)
+    if variant in {"tail_boost", "population_log_tail"}:
+        tail_multiplier = 1.0 + 0.35 * min(2.0, max(0.0, pressure - 2.0))
+    else:
+        tail_multiplier = 1.0
+    retention = (
+        6.4
+        * service
+        * concurrent_fraction
+        * backlog_fraction
+        * density_fraction
+        * population_fraction
+        * drain_discount
+        * tail_multiplier
+    )
+    cap_multiplier = 1.0
+    if variant == "light_load_cap":
+        load_ratio = service / protected
+        lightness = 1.0 / (1.0 + (load_ratio / 2.0) * (load_ratio / 2.0))
+        population_boost = 1.0 - (1.0 / population_pressure)
+        cap_multiplier += 1.1 * max(0.0, population_boost) * lightness
+    return min(0.95 * service * cap_multiplier, retention)
 
 
 def qec_next_stage(stage: Stage) -> Optional[Stage]:
@@ -516,6 +1236,10 @@ def qec_decode_time_s(
 ) -> float:
     if not cfg.enabled:
         return base_decode_s
+    calibrated = qec_calibrated_decode_estimate(job, cfg, track_state=track_state)
+    if calibrated is not None:
+        return calibrated.total_s
+
     prof = decoder_profile(cfg.decoder)
     stats = qec_code_stats(job, cfg)
     ref_syn = max(1, int(cfg.decode_reference_syndromes))
@@ -538,7 +1262,7 @@ def qec_decode_time_s(
     scale = max(0.0, float(cfg.decode_scale))
 
     iter_scale = 1.0
-    if normalize_decoder(cfg.decoder) in ("belief_propagation", "bp_lsd", "bp_otf", "bp_sf"):
+    if normalize_decoder(cfg.decoder) in ("belief_propagation", "bp_osd", "bp_lsd", "belief_find", "bp_otf", "bp_sf"):
         extra_iters = max(0, int(cfg.bp_iterations) - int(prof.bp_iter_ref))
         iter_scale += prof.bp_iter_alpha * float(extra_iters)
         iter_scale += prof.postprocess_alpha * max(0, int(cfg.bp_osd_order))
@@ -631,6 +1355,12 @@ def validate_qec_config(cfg: QECConfig) -> None:
         raise ValueError("QEC decode_batch_syndromes must be >= 1")
     if cfg.decode_scale < 0.0:
         raise ValueError("QEC decode_scale must be >= 0")
+    if cfg.transfer_scale < 0.0:
+        raise ValueError("QEC transfer_scale must be >= 0")
+    if cfg.controller_scale < 0.0:
+        raise ValueError("QEC controller_scale must be >= 0")
+    if cfg.physical_error < 0.0 or cfg.physical_error >= 1.0:
+        raise ValueError("QEC physical_error must be in [0, 1)")
     if cfg.syndrome_bytes < 0 or cfg.feedback_bytes < 0:
         raise ValueError("QEC payload sizes must be >= 0")
     if cfg.fluid_reference_active_dqc <= 0:
@@ -684,9 +1414,13 @@ def validate_qec_config(cfg: QECConfig) -> None:
 
 
 __all__ = [
+    "QECAllocationProfile",
+    "QECCalibrationKey",
     "QECCodeStats",
     "QECConfig",
     "QECDecoderProfile",
+    "QECDecoderRuntimeEstimate",
+    "QECPowerLawCalibration",
     "QEC_DRAIN_STAGES",
     "QEC_STAGES",
     "decoder_profile",
@@ -697,10 +1431,27 @@ __all__ = [
     "normalize_decoder",
     "normalize_qec_compute_mode",
     "normalize_qec_model",
+    "qec_allocation_profile",
+    "qec_calibrated_decode_estimate",
+    "qec_calibrated_model",
     "qec_code_stats",
+    "qec_stage_queue_decode_endpoint_coupling",
+    "qec_stage_queue_completion_s",
+    "qec_stage_queue_downstream_backpressure_weight",
+    "qec_stage_queue_effective_duration_s",
+    "qec_stage_queue_heavy_shared_tail_s",
+    "qec_stage_queue_light_single_shared_tail_s",
+    "qec_stage_queue_light_shared_resource_slack",
+    "qec_stage_queue_retention_s",
+    "qec_stage_queue_retention_variant",
+    "qec_stage_queue_stage_capacities",
+    "qec_uses_auto_stage_queue_fluid",
+    "qec_uses_chunked_stage_queue_fluid",
     "qec_uses_dynamic_fluid",
     "qec_uses_fluid",
     "qec_uses_full_stage",
+    "qec_uses_shared_resource_slack_fluid",
+    "qec_uses_stage_queue_fluid",
     "qec_decode_time_s",
     "qec_feedback_bytes",
     "qec_next_stage",

@@ -260,6 +260,36 @@ pub(crate) fn derive_decode_time_s(
     include_neural_load: bool,
 ) -> f64 {
     let (family, distance, _data, checks) = derive_code_stats(logical_qubits, fallback);
+    if fallback.calibrated_decode_intercept_s.is_finite()
+        && fallback.calibrated_decode_intercept_s > 0.0
+    {
+        let rounds = if fallback.rounds > 0 {
+            fallback.rounds
+        } else {
+            distance
+        }
+        .max(1);
+        let batch = fallback.decode_batch_syndromes.max(1);
+        let p = if fallback.physical_error.is_finite() {
+            fallback.physical_error
+        } else {
+            0.001
+        }
+        .clamp(1.0e-12, 1.0 - 1.0e-12);
+        let mut decode = fallback.calibrated_decode_intercept_s
+            * (distance.max(1) as f64).powf(fallback.calibrated_decode_distance_exp)
+            * (rounds as f64).powf(fallback.calibrated_decode_rounds_exp)
+            * (batch as f64).powf(fallback.calibrated_decode_batch_exp)
+            * p.powf(fallback.calibrated_decode_physical_error_exp)
+            * fallback.decode_scale.max(0.0);
+        if fallback.decoder_timeout_s > 0.0 {
+            decode = decode.min(fallback.decoder_timeout_s);
+        }
+        if fallback.calibrated_add_neural_model_load && include_neural_load {
+            decode += fallback.neural_model_load_s.max(0.0);
+        }
+        return decode.max(0.0);
+    }
     let (
         decode_factor,
         fixed_overhead,
@@ -300,6 +330,45 @@ pub(crate) fn derive_decode_time_s(
         "neural_gnn" => (
             8.00, 12e-6, 1.10, 1.15, 0.8, 0.8, 20, 0.0, 5.0, 0.25, true, false, 0.0, 0.0,
         ),
+        "bp_osd" => (
+            1.45, 0.0, 1.15, 1.1, 0.75, 0.75, 20, 0.03, 5.0, 0.0, false, false, 0.0, 0.18,
+        ),
+        "belief_find" => (
+            0.9, 0.0, 1.05, 0.98, 0.65, 0.55, 20, 0.022, 5.0, 0.0, false, false, 0.0, 0.08,
+        ),
+        "neural_ising" => (
+            7.0, 1.2e-05, 1.0, 1.1, 0.7, 0.7, 20, 0.0, 0.912772, 0.2, true, false, 0.0, 0.0,
+        ),
+        "sparse_blossom" => (
+            0.95, 0.0, 1.45, 1.65, 0.9, 0.8, 20, 0.0, 5.0, 0.0, false, false, 0.0, 0.0,
+        ),
+        "fusion_blossom" => (
+            1.2, 0.0, 1.55, 1.7, 1.0, 0.9, 20, 0.0, 5.0, 0.0, false, false, 0.0, 0.0,
+        ),
+        "fusion_blossom_windowed" => (
+            0.85, 1e-06, 1.2, 1.5, 0.7, 0.75, 20, 0.0, 5.0, 0.0, false, true, 0.45, 0.0,
+        ),
+        "fusion_blossom_official_streaming" => (
+            0.8, 1e-06, 1.2, 1.5, 0.7, 0.75, 20, 0.0, 5.0, 0.0, false, true, 0.6, 0.0,
+        ),
+        "parallel_window_fusion_blossom" => (
+            0.7, 1e-06, 1.1, 1.45, 0.65, 0.75, 20, 0.0, 5.0, 0.0, false, true, 0.65, 0.0,
+        ),
+        "parallel_window_pymatching" => (
+            0.72, 1e-06, 1.1, 1.45, 0.65, 0.75, 20, 0.0, 5.0, 0.0, false, true, 0.65, 0.0,
+        ),
+        "qecsim_toric_mwpm" => (
+            1.3, 0.0, 1.5, 1.7, 1.0, 0.9, 20, 0.0, 5.0, 0.0, false, false, 0.0, 0.0,
+        ),
+        "qecsim_toric_stim_mpp_mwpm" => (
+            1.15, 0.0, 1.5, 1.7, 1.0, 0.9, 20, 0.0, 5.0, 0.0, false, false, 0.0, 0.0,
+        ),
+        "qecsim_toric_stim_gate_mwpm" => (
+            1.25, 0.0, 1.55, 1.7, 1.0, 0.9, 20, 0.0, 5.0, 0.0, false, false, 0.0, 0.0,
+        ),
+        "qecsim_color_mps" => (
+            3.0, 0.0, 2.0, 2.0, 2.0, 2.0, 20, 0.0, 5.0, 0.0, false, false, 0.0, 0.0,
+        ),
         _ => (
             1.00, 0.0, 1.50, 1.70, 1.0, 0.9, 20, 0.0, 5.0, 0.0, false, false, 0.0, 0.0,
         ),
@@ -316,7 +385,7 @@ pub(crate) fn derive_decode_time_s(
     let mut iter_scale = 1.0;
     if matches!(
         fallback.decoder.trim().to_lowercase().as_str(),
-        "belief_propagation" | "bp_lsd" | "bp_otf" | "bp_sf"
+        "belief_propagation" | "bp_osd" | "bp_lsd" | "belief_find" | "bp_otf" | "bp_sf"
     ) {
         let extra_iters = (fallback.bp_iterations - bp_iter_ref).max(0);
         iter_scale += bp_iter_alpha * extra_iters as f64;
@@ -401,13 +470,30 @@ fn derive_exec_multiplier_from_facts(facts: QecWorkloadFacts) -> f64 {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NativeQECConfigFallback {
     pub(crate) model: String,
+    pub(crate) rounds: i64,
     pub(crate) syndrome_bytes: i64,
     pub(crate) feedback_bytes: i64,
     pub(crate) decode_s: f64,
     pub(crate) decoder: String,
     pub(crate) decode_batch_syndromes: i64,
     pub(crate) decode_scale: f64,
+    pub(crate) transfer_scale: f64,
+    pub(crate) controller_scale: f64,
     pub(crate) neural_model_load_s: f64,
+    pub(crate) machine_provider: String,
+    pub(crate) allocation_profile: String,
+    pub(crate) decoder_provider: String,
+    pub(crate) decoder_backend: String,
+    pub(crate) calibration_version: String,
+    pub(crate) physical_error: f64,
+    pub(crate) calibrated_decode_intercept_s: f64,
+    pub(crate) calibrated_decode_distance_exp: f64,
+    pub(crate) calibrated_decode_rounds_exp: f64,
+    pub(crate) calibrated_decode_batch_exp: f64,
+    pub(crate) calibrated_decode_physical_error_exp: f64,
+    pub(crate) calibrated_decode_unit_kind: String,
+    pub(crate) calibrated_decode_source: String,
+    pub(crate) calibrated_add_neural_model_load: bool,
     pub(crate) decode_reference_syndromes: i64,
     pub(crate) decode_reference_distance: i64,
     pub(crate) bp_iterations: i64,
@@ -443,13 +529,33 @@ impl NativeQECConfigFallback {
     pub(crate) fn from_native_config(config: &NativeConfig) -> Self {
         Self {
             model: config.runtime.qec.model.clone(),
+            rounds: config.runtime.qec.rounds,
             syndrome_bytes: config.runtime.qec.syndrome_bytes,
             feedback_bytes: config.runtime.qec.feedback_bytes,
             decode_s: config.runtime.qec.decode_s,
             decoder: config.runtime.qec.decoder.clone(),
             decode_batch_syndromes: config.runtime.qec.decode_batch_syndromes,
             decode_scale: config.runtime.qec.decode_scale,
+            transfer_scale: config.runtime.qec.transfer_scale,
+            controller_scale: config.runtime.qec.controller_scale,
             neural_model_load_s: config.runtime.qec.neural_model_load_s,
+            machine_provider: config.runtime.qec.machine_provider.clone(),
+            allocation_profile: config.runtime.qec.allocation_profile.clone(),
+            decoder_provider: config.runtime.qec.decoder_provider.clone(),
+            decoder_backend: config.runtime.qec.decoder_backend.clone(),
+            calibration_version: config.runtime.qec.calibration_version.clone(),
+            physical_error: config.runtime.qec.physical_error,
+            calibrated_decode_intercept_s: config.runtime.qec.calibrated_decode_intercept_s,
+            calibrated_decode_distance_exp: config.runtime.qec.calibrated_decode_distance_exp,
+            calibrated_decode_rounds_exp: config.runtime.qec.calibrated_decode_rounds_exp,
+            calibrated_decode_batch_exp: config.runtime.qec.calibrated_decode_batch_exp,
+            calibrated_decode_physical_error_exp: config
+                .runtime
+                .qec
+                .calibrated_decode_physical_error_exp,
+            calibrated_decode_unit_kind: config.runtime.qec.calibrated_decode_unit_kind.clone(),
+            calibrated_decode_source: config.runtime.qec.calibrated_decode_source.clone(),
+            calibrated_add_neural_model_load: config.runtime.qec.calibrated_add_neural_model_load,
             decode_reference_syndromes: config.runtime.qec.decode_reference_syndromes,
             decode_reference_distance: config.runtime.qec.decode_reference_distance,
             bp_iterations: config.runtime.qec.bp_iterations,
