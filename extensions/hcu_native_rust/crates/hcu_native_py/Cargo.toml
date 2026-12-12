@@ -1,0 +1,22 @@
+[package]
+name = "hcu_native_rs"
+version.workspace = true
+edition.workspace = true
+description = "Python bridge for the native HCU simulator"
+
+[lib]
+name = "hcu_native_rs"
+crate-type = ["cdylib", "rlib"]
+test = false
+
+[features]
+default = []
+python-module = ["pyo3/extension-module"]
+
+[dependencies]
+hcu_native_core = { path = "../hcu_native_core" }
+pyo3.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+pyo3-build-config = "0.21"

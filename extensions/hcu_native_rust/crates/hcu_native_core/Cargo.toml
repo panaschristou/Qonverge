@@ -1,0 +1,11 @@
+[package]
+name = "hcu_native_core"
+version.workspace = true
+edition.workspace = true
+description = "Pure Rust core engine for the native HCU simulator"
+
+[dependencies]
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

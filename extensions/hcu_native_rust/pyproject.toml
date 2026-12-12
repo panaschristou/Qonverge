@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "hcu_native_rs"
+version = "0.1.0"
+description = "Native HCU simulator skeleton"
+requires-python = ">=3.9"
+
+[tool.maturin]
+manifest-path = "crates/hcu_native_py/Cargo.toml"
+module-name = "hcu_native_rs"
+features = ["python-module"]
