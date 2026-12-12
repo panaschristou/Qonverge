@@ -7,7 +7,7 @@ import math
 from statistics import fmean
 from typing import Dict, Optional, Tuple
 
-from hybridqc.simulator.workloads.spec import Device, JobSpec, Stage
+from hybridqc.workloads.spec import Device, JobSpec, Stage
 
 QEM_PRE_STAGES: tuple[Stage, ...] = (
     "QEM_CALIBRATE",

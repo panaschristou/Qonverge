@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, List, Optional
+from collections.abc import Iterable, Mapping
+from typing import Any
 
-from hybridqc.subroutines.compilation import CompilationConfig
-from hybridqc.subroutines.circuit_cutting import CircuitCuttingConfig
-from hybridqc.simulator.policies.batching import PolicyBase
 from hybridqc.hcu.runtime_profiles import ControlRuntimeModel, DWaveQAModel, IBMDQCModel
+from hybridqc.hcu.topology import HCUCompleteGraph
+from hybridqc.modeling.workload import JobSpec
+from hybridqc.subroutines.circuit_cutting import CircuitCuttingConfig
+from hybridqc.subroutines.compilation import CompilationConfig
 from hybridqc.subroutines.qec import QECConfig
 from hybridqc.subroutines.qem import QEMConfig
-from hybridqc.hcu.topology import HCUCompleteGraph
-from hybridqc.simulator.workloads.spec import JobSpec
 
-from .interface import NativeJobSpec
+from .schema import NativeJobSpec, NativePolicyConfig
 
 
 def normalize_jobs(
@@ -22,21 +22,21 @@ def normalize_jobs(
     graph: HCUCompleteGraph,
     qa_model: DWaveQAModel,
     dqc_model: IBMDQCModel,
-    control_runtime: Optional[ControlRuntimeModel] = None,
-    compilation_cfg: Optional[CompilationConfig] = None,
-    qem_cfg: Optional[QEMConfig] = None,
-    cutting_cfg: Optional[CircuitCuttingConfig] = None,
-    qec_cfg: Optional[QECConfig] = None,
-    arrival_cfg: Optional[Any] = None,
-    policy: Optional[PolicyBase] = None,
-    classical_model: Optional[Any] = None,
-    stage_model: Optional[Any] = None,
+    control_runtime: ControlRuntimeModel | None = None,
+    compilation_cfg: CompilationConfig | None = None,
+    qem_cfg: QEMConfig | None = None,
+    cutting_cfg: CircuitCuttingConfig | None = None,
+    qec_cfg: QECConfig | None = None,
+    arrival_cfg: Any | None = None,
+    policy: NativePolicyConfig | Mapping[str, object] | None = None,
+    classical_model: Any | None = None,
+    stage_model: Any | None = None,
     host_model: str = "ops",
-    quality_cfg: Optional[Any] = None,
-    planning_cfg: Optional[Any] = None,
+    quality_cfg: Any | None = None,
+    planning_cfg: Any | None = None,
     sim_seed: int = 0,
-) -> List[NativeJobSpec]:
-    from .convert import normalize_jobs as _normalize_jobs
+) -> list[NativeJobSpec]:
+    from .lowering.jobs import normalize_jobs as _normalize_jobs
 
     return _normalize_jobs(
         jobs,

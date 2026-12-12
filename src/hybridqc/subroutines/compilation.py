@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import math
 from typing import Dict, Optional
 
-from hybridqc.simulator.workloads.spec import Device, JobSpec, Stage
+from hybridqc.workloads.spec import Device, JobSpec, Stage
 
 COMPILATION_STAGES: tuple[Stage, ...] = (
     "COMPILATION_ANALYZE",
