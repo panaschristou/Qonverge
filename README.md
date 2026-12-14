@@ -62,7 +62,7 @@ A faster decoder can only help once it receives the measurements. Qonverge follo
 
 Qonverge combines configurable architecture models with a proprietary collection of hardware measurements, communication characteristics and performance profiles.
 
-This combination enables architecture studies informed by real hardware behavior and supports the evaluation of emerging quantum–classical infrastructure. As hardware platforms evolve, Qonverge can incorporate new measurements and evaluate their impact on application performance.
+We validated our processor timing models against experiments on three IBM Quantum systems (Fez, Kingston and Marrakesh) and two D-Wave machines (Advantage 1 and Advantage 2). [HybridQC](https://arxiv.org/abs/2607.13352) reports those measurements. In a separate study, we tested our models of the classical error correction pipeline across 960 CPU and GPU runs. [TandemQEC](https://arxiv.org/abs/2607.13351v2) reports a median absolute relative error of 1.06% for median pipeline latency. We use these timing models to simulate how design choices affect application runtime.
 
 The software supports independent studies using user-supplied hardware parameters. Qonverge maintains its proprietary measurement datasets and calibrated performance profiles separately.
 
@@ -130,14 +130,30 @@ Python prepares experiments through the `hybridqc` package. The Rust engine adva
 
 ## 🔭 From architecture exploration to integrated quantum–HPC systems
 
-Qonverge is building toward a unified engineering platform that connects the design, provisioning and operation of quantum–classical computing infrastructure.
+Teams start by testing an error correction design. They can then use the same component models to estimate the resources an application needs and, ultimately, schedule jobs on the deployed system.
 
-| Product | Status | Objective |
+| Product | Repository status | Decision it supports |
 | --- | --- | --- |
-| **Qonverge QEC** | Implemented | Design and provision infrastructure for real-time quantum error correction. |
-| **Qonverge Resource Estimation** | Planned | Translate application requirements into quantum, classical and communication resource requirements. |
-| **Qonverge System Management** | Planned | Coordinate workloads and manage resources across integrated quantum–classical systems. |
+| Qonverge QEC | Implemented | Which combination of decoder capacity and link bandwidth lets the quantum processor keep working? |
+| Qonverge Resource Estimation | Planned | What quantum and classical resources does an application need to meet its runtime target? |
+| Qonverge System Orchestration | Planned | Which jobs can run together while meeting their feedback deadlines? |
 
-Our development roadmap includes broader hardware characterization, magic-state factory modeling, workload-aware resource management and coordinated execution across quantum and classical resources.
+**Development plan**
+
+Today, Qonverge QEC lets engineers compare architectures and identify where data transfer or decoding holds up a quantum workload.
+
+1. **Year 1 · Bring in partner measurements.** Connect hardware timing profiles and software interfaces so a partner can reproduce a baseline with its own components.
+2. **Year 2 · Test a reference design.** Compare predicted and measured feedback times on a partner testbed with a controller, decoder server and interconnect.
+3. **Year 3 · Pilot live scheduling.** Coordinate concurrent jobs on a shared installation and measure how often the system meets feedback deadlines.
+4. **Year 4 · Repeat the deployment.** Give a second site the interfaces, calibration procedures and acceptance tests needed to reproduce performance independently.
+5. **Year 5 · Deliver an integrated system.** Package hardware from multiple vendors with Qonverge software, deployment services and support for laboratories and HPC centers.
+
+We also plan to extend application estimates to include magic-state factories and the effect of state supply on runtime.
+
+We plan to license Qonverge to quantum hardware and software vendors. Our first pilot would use a partner’s measurements to select a configuration for a hardware trial.
+
+**Where we want to collaborate**
+
+We welcome teams that can supply measurements or host a reference system. We would like to work with AMD, Intel and NVIDIA on processor and accelerator timing, IBM Quantum, Google Quantum AI, IonQ and Quantinuum on quantum hardware profiles, and Quantum Machines, Qblox and Riverlane on control and decoding. For example, a pilot could combine measured AMD CPU performance with IonQ trapped-ion timing to estimate the classical capacity needed for a target workload. These are prospective collaborations.
 
 **Our long-term vision is to deliver tightly integrated quantum–HPC systems that combine hardware from multiple vendors with Qonverge’s infrastructure engineering and system management software.**
