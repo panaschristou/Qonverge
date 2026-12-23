@@ -132,25 +132,43 @@ Python prepares experiments through the `hybridqc` package. The Rust engine adva
 
 Teams start by testing an error correction design. They can then use the same component models to estimate the resources an application needs and, ultimately, schedule jobs on the deployed system.
 
-| Product | Repository status | Decision it supports |
+| Product | Platform availability | Decision it supports |
 | --- | --- | --- |
-| Qonverge QEC | Implemented | Which combination of decoder capacity and link bandwidth lets the quantum processor keep working? |
-| Qonverge Resource Estimation | Planned | What quantum and classical resources does an application need to meet its runtime target? |
-| Qonverge System Orchestration | Planned | Which jobs can run together while meeting their feedback deadlines? |
+| Qonverge QEC | Available through pilots | Which combination of decoder capacity and link bandwidth lets the quantum processor keep working? |
+| Qonverge Capacity | Preview | What quantum and classical resources does an application need to meet its runtime target? |
+| Qonverge Runtime | In development | Which jobs can run together while meeting their feedback deadlines? |
 
-**Development plan**
+This repository contains the Qonverge QEC engine. Qonverge Capacity and Qonverge Runtime are part of our broader platform development.
 
-Today, Qonverge QEC lets engineers compare architectures and identify where data transfer or decoding holds up a quantum workload.
+### 🚀 Development plan
 
-1. **Year 1 · Bring in partner measurements.** Connect hardware timing profiles and software interfaces so a partner can reproduce a baseline with its own components.
-2. **Year 2 · Test a reference design.** Compare predicted and measured feedback times on a partner testbed with a controller, decoder server and interconnect.
-3. **Year 3 · Pilot live scheduling.** Coordinate concurrent jobs on a shared installation and measure how often the system meets feedback deadlines.
-4. **Year 4 · Repeat the deployment.** Give a second site the interfaces, calibration procedures and acceptance tests needed to reproduce performance independently.
-5. **Year 5 · Deliver an integrated system.** Package hardware from multiple vendors with Qonverge software, deployment services and support for laboratories and HPC centers.
+Qonverge is building an integrated platform for designing, provisioning and operating fault-tolerant quantum computing systems. Over the next 36 months, we plan to expand our existing engineering capabilities into a commercial platform connecting quantum hardware, classical infrastructure and system software.
 
-We also plan to extend application estimates to include magic-state factories and the effect of state supply on runtime.
+**Available today · Qonverge Engine and QEC pilots**
 
-We plan to license Qonverge to quantum hardware and software vendors. Our first pilot would use a partner’s measurements to select a configuration for a hardware trial.
+Engineers can evaluate quantum–classical architectures, compare hardware configurations and identify communication and decoding bottlenecks. Qonverge QEC is available through team-led pilots, alongside eight interactive demonstrations.
+
+**Next 6 months · Self-service Qonverge Cloud**
+
+Enable engineering teams to configure architectures, run QEC and capacity studies, compare competing designs and export reproducible results through private cloud workspaces.
+
+**6–12 months · Vendor Integration Platform**
+
+Provide hardware and software vendors with reusable integration interfaces, component profiles and validation tools. We aim to onboard two to three design partners and demonstrate our first multi-vendor reference architecture.
+
+**12–24 months · Enterprise FTQC Engineering Platform**
+
+Expand into full-system capacity planning, architecture optimization and continuous validation against partner testbeds. Support private-cloud and on-premises deployments, with scheduling recommendations evaluated against operational workloads.
+
+**24–36 months · Integrated FTQC Systems Platform**
+
+Bring together partner quantum processors, controllers, decoders, accelerators and classical infrastructure through Qonverge software. Enable deployable reference architectures, application-level provisioning and runtime coordination across multiple quantum processors and shared computing resources.
+
+[Explore our full development roadmap →](https://qonverge.tech/roadmap/)
+
+Future extensions to this public repository will include modeling of magic-state production, storage and their impact on application performance.
+
+We plan to commercialize Qonverge through enterprise software licensing, vendor integrations and engineering services. Partner pilots will use measured hardware and software performance to evaluate architectures, guide infrastructure investments and prepare integrated systems for deployment.
 
 **Where we want to collaborate**
 
